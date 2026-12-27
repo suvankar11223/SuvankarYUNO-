@@ -111,8 +111,11 @@ class Protocol(RuleBasedStateMachine):
         except (StaleGeneration, *REFUSED):
             assert self._digest() == before  # refused means nothing at all was written
             return
+        if result.replayed:  # the same commit again, perhaps long after a newer message
+            assert self._digest() == before
+            return
         assert self.newest[ref.conversation_id] == ref.generation_id
-        if facts and not result.replayed:
+        if facts:
             assert (seq > self.fact_seq) == (not result.ignored_facts)
             if seq > self.fact_seq:
                 self.fact_seq, self.fact_value = seq, f"city{seq}"
