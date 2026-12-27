@@ -5,11 +5,12 @@ Cancelling that await does not stop the thread: the fence in `commit`, not cance
 keeps stale work out.
 """
 
+import json
 import sqlite3
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 
 from yuno.db import Database
 from yuno.domain import (
@@ -17,6 +18,7 @@ from yuno.domain import (
     ActionChange,
     ActionStatus,
     CancelReminder,
+    CompleteReminder,
     ContextLimitExceeded,
     CreateReminder,
     FactWrite,
@@ -29,6 +31,7 @@ from yuno.domain import (
     Outcome,
     OutdatedIntent,
     RequestConflict,
+    RetryReminder,
     ReviseReminder,
     RevisionConflict,
     StaleClaim,
@@ -39,7 +42,9 @@ from yuno.domain import (
 )
 
 MAX_ATTEMPTS = 2
-ATTEMPT_MS = 60_000
+MAX_STARTS = 3  # automatic restarts of one message after crashes, including the first run
+ATTEMPT_LEASE_MS = 20_000  # a live worker renews this every few seconds
+ATTEMPT_MAX_MS = 300_000  # no renewal can extend an attempt past this
 LEASE_MS = 30_000
 MAX_CLAIMS = 3
 OPEN = "('pending', 'awaiting_clarification')"
@@ -77,6 +82,17 @@ class Reminder:
     title: str
     due_at: int
     timezone: str
+
+
+@dataclass(frozen=True)
+class AttemptMetrics:
+    provider: str
+    model: str
+    route_reason: str
+    first_token_ms: int | None = None
+    latency_ms: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +146,119 @@ class Store:
             )
         return conversation_id
 
+    def conversations(self, user_id: str) -> list[dict[str, object]]:
+        """Newest activity first. The title is the first thing the user said."""
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT c.id, c.created_at,"
+                " (SELECT substr(text, 1, 80) FROM messages WHERE conversation_id = c.id"
+                "  ORDER BY user_seq LIMIT 1) AS title,"
+                " (SELECT MAX(created_at) FROM messages WHERE conversation_id = c.id) AS last_at"
+                " FROM conversations c WHERE c.user_id = ? AND c.kind = 'chat'"
+                " ORDER BY COALESCE(last_at, c.created_at) DESC LIMIT 50",
+                (user_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def settings(self, user_id: str) -> dict[str, object]:
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT timezone, cloud_enabled FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+        if row is None:
+            raise NotFound("user")
+        return {"timezone": row["timezone"], "cloud_enabled": bool(row["cloud_enabled"])}
+
+    def update_settings(
+        self, user_id: str, timezone: str | None = None, cloud_enabled: bool | None = None
+    ) -> None:
+        with self.db.write() as conn:
+            changed = conn.execute(
+                "UPDATE users SET timezone = COALESCE(?, timezone),"
+                " cloud_enabled = COALESCE(?, cloud_enabled) WHERE id = ?",
+                (timezone, cloud_enabled, user_id),
+            ).rowcount
+            if not changed:
+                raise NotFound("user")
+
+    def delete_user(self, user_id: str) -> None:
+        """Erase everything about one user in one transaction."""
+        with self.db.write() as conn:
+            conn.execute("PRAGMA defer_foreign_keys = ON")
+            if not conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
+                raise NotFound("user")
+            own_generations = "(SELECT id FROM generations WHERE user_id = ?)"
+            for table, where in (
+                ("notifications", "user_id = ?"),
+                ("action_events", "user_id = ?"),
+                ("memory_facts", "user_id = ?"),
+                ("actions", "user_id = ?"),
+                ("action_revisions", "user_id = ?"),
+                ("responses", f"generation_id IN {own_generations}"),
+                ("attempts", f"generation_id IN {own_generations}"),
+                ("generation_inputs", f"generation_id IN {own_generations}"),
+                ("generations", "user_id = ?"),
+                ("messages", "user_id = ?"),
+                ("conversations", "user_id = ?"),
+                ("users", "id = ?"),
+            ):
+                conn.execute(f"DELETE FROM {table} WHERE {where}", (user_id,))
+
+    def user_command(
+        self, user_id: str, request_id: str, change: ActionChange | FactWrite, summary: str
+    ) -> bool:
+        """Apply one change the user made with a control in the interface.
+
+        It takes the next user_seq like any message, so a reply still being generated from an older
+        message cannot undo it. `source_message_id` in `change` is ignored: the command records
+        itself as its own source. Returns False when this request had already been applied.
+        """
+        payload = digest([type(change).__name__, asdict(change)])
+        now = self.clock()
+        with self.db.write() as conn:
+            row = conn.execute(
+                "SELECT id FROM conversations WHERE user_id = ? AND kind = 'controls'", (user_id,)
+            ).fetchone()
+            controls = row["id"] if row else new_id()
+            if row is None:
+                if not conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
+                    raise NotFound("user")
+                conn.execute(
+                    "INSERT INTO conversations (id, user_id, created_at, kind) VALUES (?, ?, ?, 'controls')",
+                    (controls, user_id, now),
+                )
+            known = conn.execute(
+                "SELECT payload_digest FROM messages WHERE conversation_id = ? AND client_request_id = ?",
+                (controls, request_id),
+            ).fetchone()
+            if known:
+                if known["payload_digest"] != payload:
+                    raise RequestConflict(request_id)
+                return False
+            seq = _next_seq(conn, user_id)
+            message_id = new_id()
+            conn.execute(
+                "INSERT INTO messages (id, user_id, conversation_id, user_seq, client_request_id,"
+                " payload_digest, text, is_private, status, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'acted', ?)",
+                (message_id, user_id, controls, seq, request_id, payload, summary, now),
+            )
+            revision = _next_revision(conn, controls)
+            generation_id = new_id()
+            conn.execute(
+                "INSERT INTO generations (id, user_id, conversation_id, revision,"
+                " trigger_message_id, status, commit_digest, created_at)"
+                " VALUES (?, ?, ?, ?, ?, 'committed', ?, ?)",
+                (generation_id, user_id, controls, revision, message_id, payload, now),
+            )
+            change = replace(change, source_message_id=message_id)
+            # An edit keeps the label the reminder or fact already has.
+            if isinstance(change, FactWrite):
+                _apply_fact(conn, user_id, generation_id, change, seq, now, private=False)
+            else:
+                _apply_action(conn, user_id, generation_id, change, seq, now, private=False)
+            return True
+
     # --- Messages, generations and attempts ---
 
     def accept_message(
@@ -146,10 +275,9 @@ class Store:
         """
         payload = digest([text, is_private])
         with self.db.write() as conn:
-            _own_conversation(conn, user_id, conversation_id)
+            _own_conversation(conn, user_id, conversation_id, chat_only=True)
             known = conn.execute(
-                "SELECT id, payload_digest FROM messages"
-                " WHERE conversation_id = ? AND client_request_id = ?",
+                "SELECT id, payload_digest FROM messages WHERE conversation_id = ? AND client_request_id = ?",
                 (conversation_id, client_request_id),
             ).fetchone()
             if known:
@@ -165,11 +293,7 @@ class Store:
             if open_context[0] >= 20 or open_context[1] + len(text) > 20_000:
                 raise ContextLimitExceeded("resolve the pending messages before sending more context")
 
-            seq = conn.execute(
-                "UPDATE users SET last_message_seq = last_message_seq + 1 WHERE id = ?"
-                " RETURNING last_message_seq",
-                (user_id,),
-            ).fetchone()[0]
+            seq = _next_seq(conn, user_id)
             message_id = new_id()
             conn.execute(
                 "INSERT INTO messages (id, user_id, conversation_id, user_seq, client_request_id,"
@@ -199,9 +323,7 @@ class Store:
                 return None
             return self._start_generation(conn, user_id, conversation_id, newest["id"])
 
-    def fail_attempt(
-        self, ref: GenerationRef, error: str, retry: bool = True
-    ) -> GenerationRef | None:
+    def fail_attempt(self, ref: GenerationRef, error: str, retry: bool = True) -> GenerationRef | None:
         """End this attempt. Returns the next attempt, or None when the generation has failed."""
         with self.db.write() as conn:
             _check_current(conn, ref)
@@ -214,9 +336,7 @@ class Store:
                     conn, ref.user_id, ref.conversation_id,
                     ref.generation_id, ref.revision, ref.attempt_number + 1,
                 )  # fmt: skip
-            conn.execute(
-                "UPDATE generations SET status = 'failed' WHERE id = ?", (ref.generation_id,)
-            )
+            conn.execute("UPDATE generations SET status = 'failed' WHERE id = ?", (ref.generation_id,))
             return None
 
     def stop_generation(self, user_id: str, conversation_id: str, generation_id: str) -> bool:
@@ -240,57 +360,95 @@ class Store:
             )
             return True
 
-    def expire_attempts(self) -> int:
-        """Fail generations whose attempt outlived its deadline, such as after a crash."""
+    def abandon_pending(self, user_id: str, conversation_id: str) -> int:
+        """Give up on messages no reply could answer, so they stop entering later turns."""
         with self.db.write() as conn:
-            expired = conn.execute(
-                "UPDATE attempts SET status = 'failed', error = 'deadline passed'"
-                " WHERE status = 'running' AND deadline_at < ? RETURNING generation_id",
-                (self.clock(),),
-            ).fetchall()
-            conn.executemany(
-                "UPDATE generations SET status = 'failed' WHERE id = ?",
-                [(row["generation_id"],) for row in expired],
+            _own_conversation(conn, user_id, conversation_id)
+            if conn.execute(
+                "SELECT 1 FROM generations WHERE conversation_id = ? AND status = 'active'",
+                (conversation_id,),
+            ).fetchone():
+                raise GenerationActive(conversation_id)
+            return conn.execute(
+                f"UPDATE messages SET status = 'abandoned' WHERE conversation_id = ? AND status IN {OPEN}",
+                (conversation_id,),
+            ).rowcount
+
+    def renew_attempt(self, ref: GenerationRef) -> bool:
+        """Heartbeat of a live worker. False means the attempt is over and the work is wasted."""
+        now = self.clock()
+        with self.db.write() as conn:
+            return bool(
+                conn.execute(
+                    "UPDATE attempts SET deadline_at = MIN(?, created_at + ?)"
+                    " WHERE id = ? AND status = 'running' AND deadline_at >= ?",
+                    (now + ATTEMPT_LEASE_MS, ATTEMPT_MAX_MS, ref.attempt_id, now),
+                ).rowcount
             )
-            return len(expired)
+
+    def record_metrics(self, ref: GenerationRef, metrics: AttemptMetrics) -> None:
+        """Observations only. They never decide anything, so no fence is needed."""
+        with self.db.write() as conn:
+            conn.execute(
+                "UPDATE attempts SET provider = ?, model = ?, route_reason = ?, first_token_ms = ?,"
+                " latency_ms = ?, input_tokens = ?, output_tokens = ? WHERE id = ?",
+                (metrics.provider, metrics.model, metrics.route_reason, metrics.first_token_ms,
+                 metrics.latency_ms, metrics.input_tokens, metrics.output_tokens, ref.attempt_id),
+            )  # fmt: skip
+
+    def cloud_attempts_since(self, since: int) -> int:
+        with self.db.read() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM attempts WHERE provider = 'cloud' AND created_at >= ?",
+                (since,),
+            ).fetchone()[0]
 
     def recover_expired(self) -> list[GenerationRef]:
-        """Fence expired in-flight attempts and resume their still-pending instructions once."""
-        recovered: list[GenerationRef] = []
+        """Restart work whose worker stopped renewing its lease. See `settle_expired`."""
+        return self.settle_expired()[0]
+
+    def settle_expired(self) -> tuple[list[GenerationRef], list[tuple[str, str, str]]]:
+        """End every expired attempt, then restart its conversation's open messages.
+
+        A message that has already started MAX_STARTS generations is left pending for the user to
+        retry or discard, so one that always kills its worker cannot loop forever.
+
+        Returns the new generations, and (user, conversation, generation) for each given up.
+        """
+        restarted, given_up = [], []
+        now = self.clock()
         with self.db.write() as conn:
             expired = conn.execute(
-                "SELECT DISTINCT g.user_id,g.conversation_id FROM attempts a "
-                "JOIN generations g ON g.id=a.generation_id "
-                "WHERE a.status='running' AND a.deadline_at < ? AND g.status='active'",
-                (self.clock(),),
+                "SELECT a.id AS attempt_id, g.id, g.user_id, g.conversation_id FROM attempts a"
+                " JOIN generations g ON g.id = a.generation_id"
+                " WHERE a.status = 'running' AND a.deadline_at < ? AND g.status = 'active'",
+                (now,),
             ).fetchall()
-            if not expired:
-                return recovered
-            conn.execute(
-                "UPDATE attempts SET status='failed',error='deadline passed' "
-                "WHERE status='running' AND deadline_at < ?", (self.clock(),)
-            )
-            conn.execute(
-                "UPDATE generations SET status='failed' WHERE status='active' AND id IN "
-                "(SELECT generation_id FROM attempts WHERE status='failed' AND error='deadline passed')"
-            )
             for row in expired:
-                active = conn.execute(
-                    "SELECT 1 FROM generations WHERE conversation_id=? AND status='active'",
-                    (row['conversation_id'],),
+                conn.execute(
+                    "UPDATE attempts SET status = 'failed', error = 'worker stopped responding' WHERE id = ?",
+                    (row["attempt_id"],),
+                )
+                conn.execute("UPDATE generations SET status = 'failed' WHERE id = ?", (row["id"],))
+                newest = conn.execute(
+                    "SELECT id, (SELECT COUNT(*) FROM generations WHERE trigger_message_id = m.id)"
+                    f" AS starts FROM messages m WHERE conversation_id = ? AND status IN {OPEN}"
+                    " ORDER BY user_seq DESC LIMIT 1",
+                    (row["conversation_id"],),
                 ).fetchone()
-                if active:
-                    continue
-                pending = conn.execute(
-                    "SELECT id FROM messages WHERE conversation_id=? AND status IN "
-                    f"{OPEN} ORDER BY user_seq DESC LIMIT 1", (row['conversation_id'],)
-                ).fetchone()
-                if pending:
-                    recovered.append(self._start_generation(conn,row['user_id'],row['conversation_id'],pending['id']))
-        return recovered
+                if newest and newest["starts"] < MAX_STARTS:
+                    restarted.append(
+                        self._start_generation(conn, row["user_id"], row["conversation_id"], newest["id"])
+                    )
+                else:
+                    given_up.append((row["user_id"], row["conversation_id"], row["id"]))
+        return restarted, given_up
 
-    def commit(self, ref: GenerationRef, outcome: Outcome) -> Committed:
+    def commit(self, ref: GenerationRef, outcome: Outcome, context_private: bool = False) -> Committed:
         """Apply everything an attempt proposed, or nothing.
+
+        `context_private` says the model was shown private data, from any turn. Its output may
+        repeat that data, so everything it produced is labelled private too.
 
         The write lock is held from the first check to the last write, so an accepted message, a
         newer attempt or a delivery claim happens wholly before this commit or wholly after it.
@@ -312,26 +470,35 @@ class Store:
             }
             validate_outcome(outcome, inputs, row["trigger_message_id"])
 
+            private = context_private or bool(
+                conn.execute(
+                    "SELECT MAX(m.is_private) FROM generation_inputs i"
+                    " JOIN messages m ON m.id = i.message_id WHERE i.generation_id = ?",
+                    (ref.generation_id,),
+                ).fetchone()[0]
+            )
+            now = self.clock()
             for change in outcome.actions:
-                _apply_action(conn, ref, change, inputs[change.source_message_id][0])
+                _apply_action(
+                    conn, ref.user_id, ref.generation_id, change,
+                    inputs[change.source_message_id][0], now, private,
+                )  # fmt: skip
             ignored = tuple(
                 fact.attribute
                 for fact in outcome.facts
-                if not _apply_fact(conn, ref, fact, inputs[fact.source_message_id][0], self.clock())
-            )
+                if not _apply_fact(
+                    conn, ref.user_id, ref.generation_id, fact,
+                    inputs[fact.source_message_id][0], now, private,
+                )
+            )  # fmt: skip
             for item in outcome.resolutions:
                 conn.execute(
                     "UPDATE messages SET status = ?, replaced_by = ? WHERE id = ?",
                     (item.status, item.replaced_by, item.message_id),
                 )
-            generation_private = conn.execute(
-                "SELECT COALESCE(MAX(m.is_private),0) FROM generation_inputs i "
-                "JOIN messages m ON m.id=i.message_id WHERE i.generation_id=?",
-                (ref.generation_id,),
-            ).fetchone()[0]
             conn.execute(
                 "INSERT INTO responses (generation_id, text, created_at, is_private) VALUES (?, ?, ?, ?)",
-                (ref.generation_id, outcome.response, self.clock(), generation_private),
+                (ref.generation_id, outcome.response, now, private),
             )
             conn.execute("UPDATE attempts SET status = 'committed' WHERE id = ?", (ref.attempt_id,))
             conn.execute(
@@ -343,11 +510,7 @@ class Store:
     def _start_generation(
         self, conn: sqlite3.Connection, user_id: str, conversation_id: str, trigger_id: str
     ) -> GenerationRef:
-        revision = conn.execute(
-            "UPDATE conversations SET generation_revision = generation_revision + 1 WHERE id = ?"
-            " RETURNING generation_revision",
-            (conversation_id,),
-        ).fetchone()[0]
+        revision = _next_revision(conn, conversation_id)
         generation_id = new_id()
         conn.execute(
             "INSERT INTO generations (id, user_id, conversation_id, revision, trigger_message_id,"
@@ -374,7 +537,7 @@ class Store:
         conn.execute(
             "INSERT INTO attempts (id, generation_id, number, deadline_at, created_at)"
             " VALUES (?, ?, ?, ?, ?)",
-            (attempt_id, generation_id, number, now + ATTEMPT_MS, now),
+            (attempt_id, generation_id, number, now + ATTEMPT_LEASE_MS, now),
         )
         return GenerationRef(user_id, conversation_id, generation_id, revision, attempt_id, number)
 
@@ -392,13 +555,11 @@ class Store:
             ).fetchone()
             if due is None:
                 return None
-            claim = Claim(
-                new_id(), due["id"], due["current_revision"], due["user_id"], due["title"]
-            )
+            claim = Claim(new_id(), due["id"], due["current_revision"], due["user_id"], due["title"])
             conn.execute(
                 "UPDATE actions SET status = 'delivering', claim_id = ?, lease_until = ?,"
-                " claim_count = claim_count + 1, version = version + 1 WHERE id = ?",
-                (claim.id, now + LEASE_MS, claim.action_id),
+                " claim_count = claim_count + 1, version = version + 1, updated_at = ? WHERE id = ?",
+                (claim.id, now + LEASE_MS, now, claim.action_id),
             )
             return claim
 
@@ -421,8 +582,8 @@ class Store:
             )
             conn.execute(
                 "UPDATE actions SET status = 'delivered', lease_until = NULL,"
-                " version = version + 1 WHERE id = ?",
-                (claim.action_id,),
+                " version = version + 1, updated_at = ? WHERE id = ?",
+                (self.clock(), claim.action_id),
             )
 
     def release_expired_claims(self) -> int:
@@ -435,9 +596,9 @@ class Store:
             return conn.execute(
                 "UPDATE actions SET"
                 " status = CASE WHEN claim_count >= ? THEN 'failed' ELSE 'scheduled' END,"
-                " claim_id = NULL, lease_until = NULL, version = version + 1"
+                " claim_id = NULL, lease_until = NULL, version = version + 1, updated_at = ?"
                 " WHERE status = 'delivering' AND lease_until < ?",
-                (MAX_CLAIMS, self.clock()),
+                (MAX_CLAIMS, self.clock(), self.clock()),
             ).rowcount
 
     # --- Reads, always scoped to one user ---
@@ -452,6 +613,97 @@ class Store:
                 (user_id,),
             ).fetchall()
         return [Reminder(row[0], ActionStatus(row[1]), *row[2:]) for row in rows]
+
+    def reminder_feed(self, user_id: str) -> list[dict[str, object]]:
+        """Reminders for the interface, open ones first, with where each one came from."""
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT a.id, a.status, a.current_revision AS revision, a.version, r.title,"
+                " r.due_at, r.timezone, a.is_private, a.updated_at, m.text AS source_text,"
+                " (SELECT MAX(created_at) FROM notifications n WHERE n.action_id = a.id) AS delivered_at"
+                " FROM actions a JOIN action_revisions r"
+                " ON r.action_id = a.id AND r.revision = a.current_revision"
+                " JOIN messages m ON m.id = a.origin_message_id WHERE a.user_id = ?"
+                " ORDER BY a.status NOT IN ('scheduled', 'delivering', 'failed'),"
+                " CASE WHEN a.status IN ('scheduled', 'delivering', 'failed') THEN r.due_at"
+                " ELSE -a.updated_at END LIMIT 200",
+                (user_id,),
+            ).fetchall()
+        return [dict(row) | {"is_private": bool(row["is_private"])} for row in rows]
+
+    def memory_feed(self, user_id: str) -> list[dict[str, object]]:
+        """Current facts with the words that justify each one, and how often each was corrected."""
+        with self.db.read() as conn:
+            rows = conn.execute(
+                "SELECT f.attribute, f.topic, f.value, f.quote, f.is_private, f.created_at,"
+                " c.kind = 'controls' AS edited_by_hand,"
+                " (SELECT COUNT(*) FROM memory_facts o WHERE o.user_id = f.user_id"
+                "  AND o.attribute = f.attribute AND o.topic = f.topic) - 1 AS corrections"
+                " FROM memory_facts f JOIN messages m ON m.id = f.source_message_id"
+                " JOIN conversations c ON c.id = m.conversation_id"
+                " WHERE f.user_id = ? AND f.status = 'current' ORDER BY f.attribute, f.topic",
+                (user_id,),
+            ).fetchall()
+        return [
+            dict(row) | {"is_private": bool(row["is_private"]), "edited_by_hand": bool(row["edited_by_hand"])}
+            for row in rows
+        ]
+
+    def transcript(self, user_id: str, conversation_id: str) -> list[dict[str, object]]:
+        """Each message once, in order, with the reply it triggered and what that reply changed."""
+        with self.db.read() as conn:
+            _own_conversation(conn, user_id, conversation_id)
+            rows = conn.execute(
+                "SELECT m.id, m.text, m.status, m.is_private, m.created_at,"
+                " g.id AS generation_id, r.text AS reply, r.is_private AS reply_private,"
+                " r.created_at AS replied_at, a.provider, a.model, a.route_reason, a.latency_ms"
+                " FROM messages m"
+                " LEFT JOIN generations g ON g.trigger_message_id = m.id AND g.status = 'committed'"
+                " LEFT JOIN responses r ON r.generation_id = g.id"
+                " LEFT JOIN attempts a ON a.generation_id = g.id AND a.status = 'committed'"
+                " WHERE m.conversation_id = ? ORDER BY m.user_seq",
+                (conversation_id,),
+            ).fetchall()
+            effects = _effects(conn, [row["generation_id"] for row in rows if row["generation_id"]])
+        return [
+            dict(row)
+            | {"is_private": bool(row["is_private"]), "reply_private": bool(row["reply_private"]),
+               "effects": effects.get(row["generation_id"], [])}
+            for row in rows
+        ]  # fmt: skip
+
+    def active_generation(self, user_id: str, conversation_id: str) -> dict[str, object] | None:
+        with self.db.read() as conn:
+            _own_conversation(conn, user_id, conversation_id)
+            row = conn.execute(
+                "SELECT id AS generation_id, revision FROM generations"
+                " WHERE conversation_id = ? AND status = 'active'",
+                (conversation_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def activity(self, user_id: str, limit: int = 60) -> dict[str, object]:
+        """What the assistant did and why: model runs, and every reminder state change."""
+        with self.db.read() as conn:
+            runs = conn.execute(
+                "SELECT a.id, a.number, a.status, a.error, a.provider, a.model, a.route_reason,"
+                " a.first_token_ms, a.latency_ms, a.input_tokens, a.output_tokens, a.created_at,"
+                " g.id AS generation_id, g.revision, substr(m.text, 1, 120) AS message"
+                " FROM attempts a JOIN generations g ON g.id = a.generation_id"
+                " JOIN messages m ON m.id = g.trigger_message_id"
+                " WHERE g.user_id = ? ORDER BY a.created_at DESC, a.number DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+            events = conn.execute(
+                "SELECT e.action_id, e.version, e.status, e.revision, e.at, r.title, r.due_at,"
+                " c.kind = 'controls' AS by_hand FROM action_events e"
+                " JOIN action_revisions r ON r.action_id = e.action_id AND r.revision = e.revision"
+                " JOIN messages m ON m.id = e.changed_by"
+                " JOIN conversations c ON c.id = m.conversation_id"
+                " WHERE e.user_id = ? ORDER BY e.at DESC, e.version DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+        return {"runs": [dict(r) for r in runs], "events": [dict(e) for e in events]}
 
     def notifications(self, user_id: str) -> list[tuple[str, int]]:
         """Delivered reminders as (action_id, revision)."""
@@ -497,11 +749,74 @@ class Store:
 # --- Steps that run inside a caller's transaction ---
 
 
-def _own_conversation(conn: sqlite3.Connection, user_id: str, conversation_id: str) -> None:
-    if not conn.execute(
-        "SELECT 1 FROM conversations WHERE id = ? AND user_id = ?", (conversation_id, user_id)
-    ).fetchone():
+def _own_conversation(
+    conn: sqlite3.Connection, user_id: str, conversation_id: str, chat_only: bool = False
+) -> None:
+    row = conn.execute(
+        "SELECT kind FROM conversations WHERE id = ? AND user_id = ?", (conversation_id, user_id)
+    ).fetchone()
+    if row is None or (chat_only and row["kind"] != "chat"):
         raise NotFound("conversation")
+
+
+def _next_seq(conn: sqlite3.Connection, user_id: str) -> int:
+    return conn.execute(
+        "UPDATE users SET last_message_seq = last_message_seq + 1 WHERE id = ? RETURNING last_message_seq",
+        (user_id,),
+    ).fetchone()[0]
+
+
+def _next_revision(conn: sqlite3.Connection, conversation_id: str) -> int:
+    return conn.execute(
+        "UPDATE conversations SET generation_revision = generation_revision + 1 WHERE id = ?"
+        " RETURNING generation_revision",
+        (conversation_id,),
+    ).fetchone()[0]
+
+
+def _effects(conn: sqlite3.Connection, generation_ids: list[str]) -> dict[str, list[dict[str, object]]]:
+    """What each generation changed, read back from the rows it wrote."""
+    effects: dict[str, list[dict[str, object]]] = {}
+    ids = json.dumps(generation_ids)
+    for row in conn.execute(
+        "SELECT r.generation_id, r.revision, r.title, r.due_at, r.timezone, r.action_id"
+        " FROM action_revisions r WHERE r.generation_id IN (SELECT value FROM json_each(?))"
+        " ORDER BY r.due_at",
+        (ids,),
+    ):
+        kind = "reminder_created" if row["revision"] == 1 else "reminder_changed"
+        effects.setdefault(row["generation_id"], []).append(
+            {"kind": kind, "title": row["title"], "due_at": row["due_at"],
+             "timezone": row["timezone"], "action_id": row["action_id"]}
+        )  # fmt: skip
+    for row in conn.execute(
+        "SELECT i.generation_id, a.id, a.status, r.title FROM actions a"
+        " JOIN action_revisions r ON r.action_id = a.id AND r.revision = a.current_revision"
+        " JOIN generation_inputs i ON i.message_id = a.changed_by"
+        " JOIN generations g ON g.id = i.generation_id AND g.status = 'committed'"
+        " WHERE a.status IN ('cancelled', 'completed')"
+        " AND g.id IN (SELECT value FROM json_each(?))",
+        (ids,),
+    ):
+        effects.setdefault(row["generation_id"], []).append(
+            {"kind": f"reminder_{row['status']}", "title": row["title"], "action_id": row["id"]}
+        )
+    for row in conn.execute(
+        "SELECT generation_id, attribute, topic, value, source_message_id, status FROM memory_facts"
+        " WHERE generation_id IN (SELECT value FROM json_each(?)) ORDER BY id",
+        (ids,),
+    ):
+        # A fact forgotten later has lost its value everywhere, including here.
+        kind = "memory_forgotten" if row["value"] is None else "memory_saved"
+        effects.setdefault(row["generation_id"], []).append(
+            {
+                "kind": kind,
+                "attribute": row["attribute"],
+                "topic": row["topic"],
+                "value": row["value"],
+            }
+        )
+    return effects
 
 
 def _open_messages(conn: sqlite3.Connection, conversation_id: str) -> tuple[str, ...]:
@@ -562,40 +877,58 @@ def _check_current(conn: sqlite3.Connection, ref: GenerationRef) -> None:
 
 
 def _apply_action(
-    conn: sqlite3.Connection, ref: GenerationRef, change: ActionChange, user_seq: int
+    conn: sqlite3.Connection,
+    user_id: str,
+    generation_id: str,
+    change: ActionChange,
+    user_seq: int,
+    now: int,
+    private: bool,
 ) -> None:
     if isinstance(change, CreateReminder):
-        normalized = " ".join("".join(ch for ch in change.title.casefold() if ch.isalnum() or ch.isspace()).split())
+        normalized = " ".join(
+            "".join(ch for ch in change.title.casefold() if ch.isalnum() or ch.isspace()).split()
+        )
         existing = conn.execute(
             "SELECT r.title FROM actions a JOIN action_revisions r "
             "ON r.action_id=a.id AND r.revision=a.current_revision "
             "WHERE a.user_id=? AND a.status IN ('scheduled','delivering')",
-            (ref.user_id,),
+            (user_id,),
         ).fetchall()
-        similar = next((row["title"] for row in existing if " ".join(
-            "".join(ch for ch in row["title"].casefold() if ch.isalnum() or ch.isspace()).split()
-        ) == normalized), None)
+        similar = next(
+            (
+                row["title"]
+                for row in existing
+                if " ".join(
+                    "".join(ch for ch in row["title"].casefold() if ch.isalnum() or ch.isspace()).split()
+                )
+                == normalized
+            ),
+            None,
+        )
         if similar and not change.separate:
-            raise InvalidOutcome("a similar open reminder exists; revise it or ask the user whether this is separate")
+            raise InvalidOutcome(
+                "a similar open reminder exists; revise it or ask the user whether this is separate"
+            )
         action_id = new_id()
         conn.execute(
-            "INSERT INTO actions (id, user_id, origin_message_id, origin_ordinal, is_private)"
-            " VALUES (?, ?, ?, ?, (SELECT MAX(is_private) FROM messages WHERE id IN "
-            "(SELECT message_id FROM generation_inputs WHERE generation_id = ?)))",
-            (action_id, ref.user_id, change.source_message_id, change.ordinal, ref.generation_id),
-        )
+            "INSERT INTO actions (id, user_id, origin_message_id, origin_ordinal, changed_by,"
+            " is_private, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (action_id, user_id, change.source_message_id, change.ordinal,
+             change.source_message_id, private, now),
+        )  # fmt: skip
         _add_revision(
-            conn, ref, action_id, 1,
+            conn, user_id, generation_id, action_id, 1,
             change.title, change.due_at, change.timezone, change.source_message_id,
         )  # fmt: skip
         return
 
     row = conn.execute(
-        "SELECT a.status, a.current_revision, r.title, r.due_at, r.timezone, m.user_seq, a.is_private, m.is_private AS source_private"
+        "SELECT a.status, a.current_revision, r.title, r.due_at, r.timezone, m.user_seq"
         " FROM actions a"
         " JOIN action_revisions r ON r.action_id = a.id AND r.revision = a.current_revision"
-        " JOIN messages m ON m.id = r.source_message_id WHERE a.id = ? AND a.user_id = ?",
-        (change.action_id, ref.user_id),
+        " JOIN messages m ON m.id = a.changed_by WHERE a.id = ? AND a.user_id = ?",
+        (change.action_id, user_id),
     ).fetchone()
     if row is None:
         raise NotFound("reminder")
@@ -604,43 +937,45 @@ def _apply_action(
     # Order matters. An older instruction must fail for good, not be told to refresh and retry.
     if user_seq < row["user_seq"]:
         raise OutdatedIntent(change.action_id)
-    if isinstance(change, CancelReminder):
-        if ActionStatus.CANCELLED not in ACTION_TRANSITIONS[status]:
-            raise InvalidTransition(status, ActionStatus.CANCELLED)
-    elif status is not ActionStatus.SCHEDULED:
-        raise InvalidTransition(status, "a new revision")
+    if isinstance(change, ReviseReminder):
+        if status is not ActionStatus.SCHEDULED:
+            raise InvalidTransition(status, "a new revision")
+        wanted = status
+    else:
+        wanted = {
+            CancelReminder: ActionStatus.CANCELLED,
+            CompleteReminder: ActionStatus.COMPLETED,
+            RetryReminder: ActionStatus.SCHEDULED,
+        }[type(change)]
+        if wanted not in ACTION_TRANSITIONS[status]:
+            raise InvalidTransition(status, wanted)
+        if isinstance(change, RetryReminder) and status is not ActionStatus.FAILED:
+            raise InvalidTransition(status, "a retry")
     if change.expected_revision != row["current_revision"]:
         raise RevisionConflict(change.action_id)
 
-    if isinstance(change, CancelReminder):
-        conn.execute(
-            "UPDATE actions SET status = 'cancelled', cancelled_by = ?, version = version + 1"
-            " WHERE id = ?",
-            (change.source_message_id, change.action_id),
-        )
-        return
-    revision = row["current_revision"] + 1
-    _add_revision(
-        conn, ref, change.action_id, revision,
-        row["title"] if change.title is None else change.title,
-        row["due_at"] if change.due_at is None else change.due_at,
-        row["timezone"], change.source_message_id,
-    )  # fmt: skip
-    source_private = conn.execute(
-        "SELECT MAX(is_private) FROM messages WHERE id IN "
-        "(SELECT message_id FROM generation_inputs WHERE generation_id = ?)",
-        (ref.generation_id,),
-    ).fetchone()[0]
+    revision = row["current_revision"]
+    if isinstance(change, ReviseReminder):
+        revision += 1
+        _add_revision(
+            conn, user_id, generation_id, change.action_id, revision,
+            row["title"] if change.title is None else change.title,
+            row["due_at"] if change.due_at is None else change.due_at,
+            row["timezone"], change.source_message_id,
+        )  # fmt: skip
+    resets_claims = isinstance(change, ReviseReminder | RetryReminder)
     conn.execute(
-        "UPDATE actions SET current_revision = ?, claim_count = 0, version = version + 1,"
-        " is_private = MAX(is_private, ?) WHERE id = ?",
-        (revision, int(bool(row["is_private"]) or bool(source_private)), change.action_id),
+        "UPDATE actions SET status = ?, current_revision = ?, changed_by = ?, updated_at = ?,"
+        " claim_count = CASE WHEN ? THEN 0 ELSE claim_count END,"
+        " is_private = MAX(is_private, ?), version = version + 1 WHERE id = ?",
+        (wanted, revision, change.source_message_id, now, resets_claims, private, change.action_id),
     )
 
 
 def _add_revision(
     conn: sqlite3.Connection,
-    ref: GenerationRef,
+    user_id: str,
+    generation_id: str,
     action_id: str,
     revision: int,
     title: str,
@@ -651,16 +986,22 @@ def _add_revision(
     conn.execute(
         "INSERT INTO action_revisions (action_id, revision, user_id, title, due_at, timezone,"
         " source_message_id, generation_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (action_id, revision, ref.user_id, title, due_at, timezone,
-         source_message_id, ref.generation_id),
+        (action_id, revision, user_id, title, due_at, timezone,
+         source_message_id, generation_id),
     )  # fmt: skip
 
 
 def _apply_fact(
-    conn: sqlite3.Connection, ref: GenerationRef, fact: FactWrite, user_seq: int, now: int
+    conn: sqlite3.Connection,
+    user_id: str,
+    generation_id: str,
+    fact: FactWrite,
+    user_seq: int,
+    now: int,
+    private: bool,
 ) -> bool:
     """Ordered by the message a fact quotes, so a late write can't undo a newer correction."""
-    key = (ref.user_id, fact.attribute, fact.topic)
+    key = (user_id, fact.attribute, " ".join(fact.topic.casefold().split()))
     latest = conn.execute(
         "SELECT f.id, m.user_seq, f.is_private FROM memory_facts f JOIN messages m ON m.id = f.source_message_id"
         " WHERE f.user_id = ? AND f.attribute = ? AND f.topic = ? AND f.status <> 'superseded'",
@@ -677,16 +1018,11 @@ def _apply_fact(
             " WHERE user_id = ? AND attribute = ? AND topic = ?",
             key,
         )
-    source_private = conn.execute(
-        "SELECT MAX(is_private) FROM messages WHERE id IN "
-        "(SELECT message_id FROM generation_inputs WHERE generation_id = ?)",
-        (ref.generation_id,),
-    ).fetchone()[0]
-    inherited_private = bool(source_private) or bool(latest and latest["is_private"])
+    private = private or bool(latest and latest["is_private"])
     conn.execute(
         "INSERT INTO memory_facts (user_id, attribute, topic, status, value, quote,"
         " source_message_id, generation_id, created_at, is_private) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (*key, "deleted" if forget else "current", fact.value, None if forget else fact.quote,
-         fact.source_message_id, ref.generation_id, now, int(inherited_private)),
+         fact.source_message_id, generation_id, now, private),
     )  # fmt: skip
     return True

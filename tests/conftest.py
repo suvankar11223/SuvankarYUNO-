@@ -1,16 +1,40 @@
-import pytest
+import os
+import tempfile
 from pathlib import Path
+
+# yuno.security and yuno.api read these at import. Tests must never touch real data or models.
+os.environ["YUNO_DATA_DIR"] = tempfile.mkdtemp(prefix="yuno-tests-")
+os.environ["YUNO_COOKIE_SECRET"] = "test-secret-long-enough-for-local-tests"
+os.environ["YUNO_ENABLE_LOCAL"] = "0"
+for name in ("OPENROUTER_API_KEY", "YUNO_ENV", "YUNO_ALLOWED_HOSTS"):
+    os.environ.pop(name, None)
+
+import pytest
+
+from tests.fakes import RecordingHub
 from yuno.db import Database
+from yuno.orchestrator import Orchestrator
 from yuno.store import Store
+
 
 @pytest.fixture
 def store(tmp_path: Path):
-    db=Database(tmp_path/'test.sqlite3')
+    db = Database(tmp_path / "test.sqlite3")
     db.migrate()
     return Store(db)
 
+
 @pytest.fixture
 def user_conversation(store):
-    user=store.create_user('Asia/Kolkata')
-    conversation=store.create_conversation(user)
-    return user,conversation
+    user = store.create_user("Asia/Kolkata")
+    return user, store.create_conversation(user)
+
+
+@pytest.fixture
+def make_engine(store):
+    def make(local=None, cloud=None):
+        engine = Orchestrator(store, RecordingHub())
+        engine.local, engine.cloud = local, cloud
+        return engine
+
+    return make

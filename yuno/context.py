@@ -1,89 +1,150 @@
 """Context selection and privacy-aware projection for model requests."""
+
 from __future__ import annotations
-from dataclasses import dataclass, replace
+
+from dataclasses import dataclass, field, replace
+
 from yuno.db import Database
+
+HISTORY_CHARS = 12_000
+FACT_CHARS = 3_000
+REMINDER_CHARS = 3_000
+EARLIER_MESSAGES = 12
+EARLIER_CHARS = 100
+
+Item = dict[str, object]
+
 
 @dataclass(frozen=True)
 class Context:
-    messages: list[dict[str, object]]
-    history: list[dict[str, object]]
-    facts: list[dict[str, object]]
-    reminders: list[dict[str, object]]
-    private: bool
+    messages: list[Item]
+    history: list[Item]
+    facts: list[Item]
+    reminders: list[Item]
+    private: bool  # a current message is private: local only
     timezone: str = "UTC"
+    earlier: list[Item] = field(default_factory=list)  # openings of messages older than `history`
+
+    @property
+    def shows_private(self) -> bool:
+        """Whether anything here is private. If so, whatever the model writes may repeat it."""
+        everything = (self.messages, self.history, self.facts, self.reminders, self.earlier)
+        return self.private or any(item["private"] for part in everything for item in part)
+
+    @property
+    def size(self) -> int:
+        return sum(len(str(i["content"])) for i in self.history) + sum(
+            len(str(i["text"])) for i in self.messages
+        )
 
 
 def build_context(db: Database, user_id: str, conversation_id: str, generation_id: str) -> Context:
     with db.read() as conn:
         user_row = conn.execute("SELECT timezone FROM users WHERE id=?", (user_id,)).fetchone()
         rows = conn.execute(
-            "SELECT m.id,m.user_seq,m.text,m.is_private,m.status FROM generation_inputs i "
-            "JOIN messages m ON m.id=i.message_id WHERE i.generation_id=? ORDER BY m.user_seq", (generation_id,)
+            "SELECT m.id,m.user_seq,m.text,m.is_private,m.status FROM generation_inputs i"
+            " JOIN messages m ON m.id=i.message_id"
+            " JOIN generations g ON g.id=i.generation_id AND g.user_id=?"
+            " WHERE i.generation_id=? ORDER BY m.user_seq",
+            (user_id, generation_id),
         ).fetchall()
-        history_rows = conn.execute(
-            "SELECT m.text,MAX(m.is_private,r.is_private),r.text FROM messages m "
-            "JOIN generations g ON g.trigger_message_id=m.id "
-            "JOIN responses r ON r.generation_id=g.id "
-            "WHERE m.conversation_id=? AND g.status='committed' "
-            "ORDER BY m.user_seq DESC LIMIT 20", (conversation_id,)
+        # Everything a reply answered belongs with it, not only the message that triggered it.
+        turns = conn.execute(
+            "SELECT (SELECT group_concat(text, char(10)) FROM"
+            "   (SELECT m.text FROM generation_inputs i JOIN messages m ON m.id=i.message_id"
+            "    WHERE i.generation_id=g.id ORDER BY m.user_seq)),"
+            " MAX(r.is_private, (SELECT MAX(m.is_private) FROM generation_inputs i"
+            "   JOIN messages m ON m.id=i.message_id WHERE i.generation_id=g.id)), r.text"
+            " FROM generations g JOIN responses r ON r.generation_id=g.id"
+            " WHERE g.conversation_id=? AND g.user_id=? AND g.status='committed'"
+            " ORDER BY g.revision DESC LIMIT 60",
+            (conversation_id, user_id),
         ).fetchall()
         facts = conn.execute(
-            "SELECT attribute,topic,value,is_private FROM memory_facts "
-            "WHERE user_id=? AND status='current' ORDER BY created_at DESC LIMIT 20", (user_id,)
+            "SELECT attribute,topic,value,is_private FROM memory_facts"
+            " WHERE user_id=? AND status='current' ORDER BY created_at DESC, id DESC LIMIT 40",
+            (user_id,),
         ).fetchall()
         reminders = conn.execute(
-            "SELECT a.id,a.status,a.current_revision,a.version,r.title,r.due_at,r.timezone,a.is_private "
-            "FROM actions a JOIN action_revisions r ON r.action_id=a.id AND r.revision=a.current_revision "
-            "WHERE a.user_id=? AND a.status IN ('scheduled','delivering') ORDER BY r.due_at LIMIT 20", (user_id,)
+            "SELECT a.id,a.status,a.current_revision,a.version,r.title,r.due_at,r.timezone,a.is_private"
+            " FROM actions a JOIN action_revisions r"
+            " ON r.action_id=a.id AND r.revision=a.current_revision"
+            " WHERE a.user_id=? AND a.status IN ('scheduled','delivering','delivered')"
+            " ORDER BY a.status='delivered', r.due_at LIMIT 20",
+            (user_id,),
         ).fetchall()
-    private = any(bool(row[3]) for row in rows)
-    history = []
-    history_chars = 0
-    for user_text, is_private, assistant_text in reversed(history_rows):
-        pair_chars = len(user_text) + len(assistant_text)
-        if history_chars + pair_chars > 12_000:
-            continue
-        history.append({"role": "user", "content": user_text, "private": bool(is_private)})
-        history.append({"role": "assistant", "content": assistant_text, "private": bool(is_private)})
-        history_chars += pair_chars
 
-    selected_facts = []
-    facts_chars = 0
-    for row in facts:
-        item = {"attribute": row[0], "topic": row[1], "value": row[2][:500], "private": bool(row[3])}
-        item_chars = len(item["attribute"]) + len(item["topic"]) + len(item["value"])
-        if facts_chars + item_chars > 3_000:
+    history: list[Item] = []
+    kept = used = 0
+    for user_text, is_private, reply in turns[:20]:  # newest first, so the budget drops the oldest
+        used += len(user_text) + len(reply)
+        if used > HISTORY_CHARS:
             break
-        selected_facts.append(item)
-        facts_chars += item_chars
-
-    selected_reminders = []
-    reminders_chars = 0
-    for row in reminders:
-        item = {"id": row[0], "status": row[1], "revision": row[2], "version": row[3],
-                "title": row[4], "due_at": row[5], "timezone": row[6], "private": bool(row[7])}
-        reminders_chars += len(item["title"])
-        if reminders_chars > 3_000:
-            break
-        selected_reminders.append(item)
+        kept += 1
+        history[:0] = [
+            {"role": "user", "content": user_text, "private": bool(is_private)},
+            {"role": "assistant", "content": reply, "private": bool(is_private)},
+        ]
+    earlier: list[Item] = [
+        {"content": text[:EARLIER_CHARS], "private": bool(is_private)}
+        for text, is_private, _ in reversed(turns[kept : kept + EARLIER_MESSAGES])
+    ]
 
     return Context(
-        messages=[{"id":r[0],"seq":r[1],"text":r[2],"private":bool(r[3]),"status":r[4]} for r in rows],
+        messages=[
+            {"id": r[0], "seq": r[1], "text": r[2], "private": bool(r[3]), "status": r[4]}
+            for r in rows
+        ],
         history=history,
-        facts=selected_facts,
-        reminders=selected_reminders,
-        private=private,
+        facts=_within(
+            [{"attribute": r[0], "topic": r[1], "value": r[2], "private": bool(r[3])} for r in facts],
+            FACT_CHARS,
+            "attribute", "topic", "value",
+        ),
+        reminders=_within(
+            [
+                {"id": r[0], "status": r[1], "revision": r[2], "version": r[3], "title": r[4],
+                 "due_at": r[5], "timezone": r[6], "private": bool(r[7])}
+                for r in reminders
+            ],
+            REMINDER_CHARS,
+            "title",
+        ),
+        private=any(bool(row[3]) for row in rows),
         timezone=user_row[0] if user_row else "UTC",
-    )
+        earlier=earlier,
+    )  # fmt: skip
+
+
+def _within(items: list[Item], budget: int, *keys: str) -> list[Item]:
+    used = 0
+    for index, item in enumerate(items):
+        used += sum(len(str(item[key])) for key in keys)
+        if used > budget:
+            return items[:index]
+    return items
 
 
 def cloud_safe_context(context: Context) -> Context:
-    """Strip private-derived history, facts and reminders before any cloud request."""
-    if context.private:
+    """Strip private-derived data before any cloud request. The only way to build cloud context."""
+    if context.private or any(item["private"] for item in context.messages):
         raise PermissionError("private current-turn context is not eligible for cloud inference")
+
+    def public(items: list[Item]) -> list[Item]:
+        return [item for item in items if not item["private"]]
+
     return replace(
         context,
-        history=[item for item in context.history if not item["private"]],
-        facts=[item for item in context.facts if not item["private"]],
-        reminders=[item for item in context.reminders if not item["private"]],
+        history=public(context.history),
+        facts=public(context.facts),
+        reminders=public(context.reminders),
+        earlier=public(context.earlier),
     )
+
+
+def fit_history(context: Context, chars: int) -> Context:
+    """Drop the oldest exchanges until the history fits a smaller model's window."""
+    history = list(context.history)
+    while history and sum(len(str(item["content"])) for item in history) > chars:
+        del history[:2]
+    return replace(context, history=history)

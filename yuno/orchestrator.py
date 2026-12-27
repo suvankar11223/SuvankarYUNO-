@@ -1,277 +1,346 @@
-"""Async turn lifecycle. SQLite work always runs outside the event loop."""
+"""Async turn lifecycle. SQLite work always runs outside the event loop.
+
+Nothing here is trusted for correctness. Cancelling a task, matching generation ids and renewing a
+lease all save work or time; the fence inside `Store.commit` is what keeps stale output out.
+"""
+
 from __future__ import annotations
 
 import asyncio
-import os
-from collections import defaultdict
+import logging
+import random
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from statistics import median
 from typing import Any
 
-from yuno.agent import JSONStringFieldStream, build_prompt, extract_visible_text, parse_outcome
-from yuno.context import build_context, cloud_safe_context
-from yuno.domain import StaleGeneration
-from yuno.providers import ProviderError, configured_providers
-from yuno.routing import choose_route, complexity_score
-from yuno.store import Store
+from yuno import agent
+from yuno.config import Settings, load
+from yuno.context import Context, build_context, cloud_safe_context, fit_history
+from yuno.domain import (
+    GenerationRef,
+    InvalidOutcome,
+    InvalidTransition,
+    NotFound,
+    OutdatedIntent,
+    RevisionConflict,
+    StaleGeneration,
+)
+from yuno.providers import ProviderError, Usage, configured_providers
+from yuno.routing import Route, choose_route, complexity_score
+from yuno.store import Accepted, AttemptMetrics, Store
+
+log = logging.getLogger("yuno.engine")
+
+HEARTBEAT_S = 5.0
+SEND_TIMEOUT_S = 2.0
+BACKOFF_S = 0.5
+CHARS_PER_TOKEN = 3.5  # rough, on the safe side for English
+PROMPT_OVERHEAD_TOKENS = 1100  # instructions, examples, facts and reminders
 
 
 class EventHub:
-    """Best-effort WebSocket fan-out; durable state always lives in SQLite."""
+    """Best-effort WebSocket fan-out per user; durable state always lives in SQLite."""
 
     def __init__(self) -> None:
         self.clients: dict[str, set[Any]] = defaultdict(set)
 
-    async def add(self, conversation_id: str, websocket: Any) -> None:
-        self.clients[conversation_id].add(websocket)
+    async def add(self, user_id: str, websocket: Any) -> None:
+        self.clients[user_id].add(websocket)
 
-    def remove(self, conversation_id: str, websocket: Any) -> None:
-        self.clients[conversation_id].discard(websocket)
+    def remove(self, user_id: str, websocket: Any) -> None:
+        self.clients[user_id].discard(websocket)
+        if not self.clients[user_id]:
+            del self.clients[user_id]
 
-    async def send(self, conversation_id: str, event: dict[str, Any]) -> None:
-        dead = []
-        for websocket in tuple(self.clients[conversation_id]):
+    async def send(self, user_id: str, event: dict[str, Any]) -> None:
+        for websocket in tuple(self.clients.get(user_id, ())):
             try:
-                await websocket.send_json(event)
-            except Exception:
-                dead.append(websocket)
-        for websocket in dead:
-            self.remove(conversation_id, websocket)
+                async with asyncio.timeout(SEND_TIMEOUT_S):
+                    await websocket.send_json(event)
+            except Exception:  # a dead or stalled browser must not hold up the turn
+                self.remove(user_id, websocket)
+
+
+@dataclass
+class Live:
+    """Text streamed so far, so a browser that reconnects can catch up."""
+
+    revision: int
+    text: str = ""
+    route: Route | None = None
+    can_switch: bool = False  # the other model is available and allowed to see this turn
 
 
 class Orchestrator:
-    def __init__(self, store: Store, hub: EventHub) -> None:
+    def __init__(self, store: Store, hub: EventHub, settings: Settings | None = None) -> None:
         self.store = store
         self.hub = hub
-        self.tasks: dict[str, asyncio.Task] = {}
-        self.local, self.cloud = configured_providers()
+        self.settings = settings or load()
+        self.local, self.cloud = configured_providers(self.settings)
+        self.tasks: dict[str, asyncio.Task] = {}  # conversation -> its newest generation's task
+        self.running: dict[str, GenerationRef] = {}  # conversation -> that generation
+        self.live: dict[str, Live] = {}  # generation -> streamed text
+        self.local_latency: deque[int] = deque(maxlen=5)
+
+    # --- Entry points ---
 
     async def submit(
-        self,
-        user_id: str,
-        conversation_id: str,
-        request_id: str,
-        text: str,
-        private: bool,
-    ):
+        self, user_id: str, conversation_id: str, request_id: str, text: str, private: bool
+    ) -> Accepted:
         accepted = await asyncio.to_thread(
-            self.store.accept_message,
-            user_id,
-            conversation_id,
-            request_id,
-            text,
-            private,
+            self.store.accept_message, user_id, conversation_id, request_id, text, private
         )
-        if accepted.duplicate:
-            # A retried HTTP request must never cancel or duplicate the original generation.
-            return accepted
-
-        old_task = self.tasks.get(conversation_id)
-        if old_task and not old_task.done():
-            old_task.cancel()
-
-        await self.hub.send(
-            conversation_id,
-            {
-                "type": "turn.accepted",
-                "session_id": conversation_id,
-                "turn_id": accepted.message_id,
-                "generation_id": accepted.generation.generation_id,
-                "attempt": accepted.generation.attempt_number,
-                "duplicate": accepted.duplicate,
-            },
-        )
-        task = asyncio.create_task(self._run(user_id, conversation_id, accepted.generation))
-        self.tasks[conversation_id] = task
+        if not accepted.duplicate:  # a retried request must not disturb the original
+            await self._launch(accepted.generation, message_id=accepted.message_id)
         return accepted
 
-    async def stop(self, user_id: str, conversation_id: str, generation_id: str) -> None:
-        stopped = await asyncio.to_thread(
-            self.store.stop_generation, user_id, conversation_id, generation_id
-        )
-        task = self.tasks.get(conversation_id)
-        if stopped and task and not task.done():
-            task.cancel()
-        await self.hub.send(
-            conversation_id,
-            {
-                "type": "generation.stopped",
-                "session_id": conversation_id,
-                "generation_id": generation_id,
-            },
-        )
+    async def stop(self, user_id: str, conversation_id: str, generation_id: str) -> bool:
+        stopped = await asyncio.to_thread(self.store.stop_generation, user_id, conversation_id, generation_id)
+        if stopped:
+            # By now the conversation may be running a newer generation. Leave that one alone.
+            running = self.running.get(conversation_id)
+            if running and running.generation_id == generation_id:
+                self.tasks[conversation_id].cancel()
+            await self._emit_to(user_id, conversation_id, generation_id, "generation.stopped")
+        return stopped
 
-    async def retry_pending(self, user_id: str, conversation_id: str) -> bool:
+    async def retry_pending(self, user_id: str, conversation_id: str) -> GenerationRef | None:
         ref = await asyncio.to_thread(self.store.resume_pending, user_id, conversation_id)
-        if ref is None:
-            return False
-        task = asyncio.create_task(self._run(user_id, conversation_id, ref))
-        self.tasks[conversation_id] = task
-        return True
+        if ref:
+            await self._launch(ref)
+        return ref
 
-    async def recover_expired(self) -> None:
-        refs = await asyncio.to_thread(self.store.recover_expired)
-        for ref in refs:
-            task = asyncio.create_task(self._run(ref.user_id, ref.conversation_id, ref))
-            self.tasks[ref.conversation_id] = task
+    async def recover_expired(self) -> int:
+        """Restart turns whose worker died, and report the ones that were given up."""
+        restarted, given_up = await asyncio.to_thread(self.store.settle_expired)
+        for ref in restarted:
+            log.warning("recovered generation", extra={"generation_id": ref.generation_id})
+            await self._launch(ref)
+        for user_id, conversation_id, generation_id in given_up:
+            await self._emit_to(
+                user_id, conversation_id, generation_id, "generation.failed",
+                error="YUNO was interrupted while answering. You can try again.",
+            )  # fmt: skip
+        return len(restarted)
 
-    async def _run(self, user_id: str, conversation_id: str, ref) -> None:
+    async def close(self) -> None:
+        tasks = list(self.tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def forget_user(self, user_id: str) -> None:
+        """Stop this user's work before their data is erased."""
+        mine = [c for c, ref in self.running.items() if ref.user_id == user_id]
+        tasks = [self.tasks[c] for c in mine]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    # --- One turn ---
+
+    async def _launch(self, ref: GenerationRef, message_id: str | None = None) -> None:
+        # Request handlers can resume in a different order from their transactions. The revision
+        # says which generation is newer. There is no await between this check and the swap.
+        current = self.running.get(ref.conversation_id)
+        if current and current.revision >= ref.revision:
+            return
+        if current:
+            self.tasks[ref.conversation_id].cancel()
+        self.running[ref.conversation_id] = ref
+        self.live[ref.generation_id] = Live(ref.revision)
+        task = asyncio.create_task(self._run(ref, message_id))
+        self.tasks[ref.conversation_id] = task
+        task.add_done_callback(lambda _: self._finished(ref))
+
+    def _finished(self, ref: GenerationRef) -> None:
+        self.live.pop(ref.generation_id, None)
+        current = self.running.get(ref.conversation_id)
+        if current and current.generation_id == ref.generation_id:
+            del self.running[ref.conversation_id]
+
+    async def _emit(self, ref: GenerationRef, kind: str, **data: Any) -> None:
+        await self._emit_to(
+            ref.user_id, ref.conversation_id, ref.generation_id, kind, revision=ref.revision, **data
+        )
+
+    async def _emit_to(
+        self, user_id: str, conversation_id: str, generation_id: str, kind: str, **data: Any
+    ) -> None:
+        await self.hub.send(
+            user_id,
+            {"type": kind, "session_id": conversation_id, "generation_id": generation_id, **data},
+        )
+
+    async def _run(self, ref: GenerationRef, message_id: str | None) -> None:
         try:
-            await self.hub.send(
-                conversation_id,
-                {
-                    "type": "generation.started",
-                    "session_id": conversation_id,
-                    "generation_id": ref.generation_id,
-                    "attempt": ref.attempt_number,
-                },
-            )
-            context = await asyncio.to_thread(
-                build_context, self.store.db, user_id, conversation_id, ref.generation_id
-            )
-            request_text = " ".join(str(message["text"]) for message in context.messages)
-            route = choose_route(
-                private=context.private,
-                local_available=self.local is not None,
-                cloud_available=self.cloud is not None,
-                complexity=complexity_score(request_text),
-            )
-            await self.hub.send(
-                conversation_id,
-                {
-                    "type": "route.selected",
-                    "session_id": conversation_id,
-                    "provider": route.provider,
-                    "reason": route.reason,
-                    "degraded": route.degraded,
-                },
-            )
-            provider = self.local if route.provider == "local" else self.cloud
-            if provider is None:
-                raise ProviderError(
-                    "No permitted inference provider is configured. Configure Ollama for "
-                    "local/private use or OpenRouter for normal requests."
-                )
-            if route.provider == "cloud":
-                context = cloud_safe_context(context)
+            await self._emit(ref, "turn.accepted", turn_id=message_id)
+            await self._attempts(ref)
+        except (StaleGeneration, NotFound):
+            return  # superseded, stopped or erased while we worked; nothing was written
 
-            async def run_stream(selected_provider, selected_context) -> str:
-                chunks = []
-                parser = JSONStringFieldStream()
-                index = 0
-                async for chunk in selected_provider.stream_text(
-                    build_prompt(selected_context),
-                    max_tokens=int(os.getenv("YUNO_MAX_OUTPUT_TOKENS", "1200")),
-                ):
-                    chunks.append(chunk)
-                    visible_delta = parser.feed(chunk)
-                    if visible_delta:
-                        await self.hub.send(
-                            conversation_id,
-                            {
-                                "type": "text.delta",
-                                "session_id": conversation_id,
-                                "generation_id": ref.generation_id,
-                                "index": index,
-                                "text": visible_delta,
-                            },
-                        )
-                        index += 1
-                return "".join(chunks)
-
+    async def _attempts(self, ref: GenerationRef) -> None:
+        """At most two attempts. Each rebuilds its context, so a retry never sees stale state."""
+        live = self.live[ref.generation_id]
+        avoid: str | None = None
+        feedback: str | None = None
+        while True:
+            retry, wait = False, 0.0
+            heartbeat = asyncio.create_task(self._heartbeat(ref, asyncio.current_task()))
             try:
-                async with asyncio.timeout(55):
-                    try:
-                        raw = await run_stream(provider, context)
-                    except ProviderError:
-                        # One route fallback is allowed for non-private context only.
-                        if context.private or route.provider == "cloud" or self.cloud is None:
-                            raise
-                        context = cloud_safe_context(context)
-                        await self.hub.send(
-                            conversation_id,
-                            {
-                                "type": "generation.reset",
-                                "session_id": conversation_id,
-                                "generation_id": ref.generation_id,
-                            },
-                        )
-                        await self.hub.send(
-                            conversation_id,
-                            {
-                                "type": "route.selected",
-                                "session_id": conversation_id,
-                                "provider": "cloud",
-                                "reason": "Local provider failed; using one permitted cloud fallback.",
-                                "degraded": True,
-                            },
-                        )
-                        raw = await run_stream(self.cloud, context)
-            except TimeoutError as exc:
-                raise ProviderError("model attempt exceeded its 55-second deadline", retryable=True) from exc
-
-            outcome = parse_outcome(raw, context)
-            committed = await asyncio.to_thread(self.store.commit, ref, outcome)
-            visible = extract_visible_text(raw)
-            await self.hub.send(
-                conversation_id,
-                {
-                    "type": "generation.completed",
-                    "session_id": conversation_id,
-                    "generation_id": ref.generation_id,
-                    "response": visible,
-                    "ignored_facts": list(committed.ignored_facts),
-                },
-            )
-        except asyncio.CancelledError:
-            # Acceptance/stop already fenced this generation in SQLite.
-            return
-        except StaleGeneration:
-            return
-        except ProviderError as exc:
-            try:
-                next_ref = await asyncio.to_thread(
-                    self.store.fail_attempt,
-                    ref,
-                    f"{type(exc).__name__}: {str(exc)[:240]}",
-                    retry=exc.retryable,
-                )
-            except Exception:
-                next_ref = None
-            if next_ref is not None:
-                await self.hub.send(
-                    conversation_id,
-                    {
-                        "type": "generation.reset",
-                        "session_id": conversation_id,
-                        "generation_id": ref.generation_id,
-                    },
-                )
-                await self._run(user_id, conversation_id, next_ref)
+                async with asyncio.timeout(self.settings.turn_timeout_s):
+                    await self._attempt(ref, live, avoid, feedback)
                 return
-            await self.hub.send(
-                conversation_id,
-                {
-                    "type": "generation.failed",
-                    "session_id": conversation_id,
-                    "generation_id": ref.generation_id,
-                    "error": str(exc)[:300],
-                },
-            )
-        except Exception as exc:
-            try:
-                await asyncio.to_thread(
-                    self.store.fail_attempt,
-                    ref,
-                    f"{type(exc).__name__}: {str(exc)[:240]}",
-                    retry=False,
-                )
+            except (StaleGeneration, NotFound):
+                raise
+            except TimeoutError:
+                error = "The model took too long to answer."
+            except ProviderError as exc:
+                error = f"{exc}."
+                retry = live.can_switch or exc.retryable
+                avoid = live.route.provider if live.route and live.can_switch else None
+                if not live.can_switch:
+                    wait = min(exc.retry_after or BACKOFF_S * 2**ref.attempt_number, 8.0)
+                    wait *= random.uniform(0.5, 1.0)
+            except InvalidOutcome as exc:
+                feedback = str(exc)
+                error, retry = f"The model's answer could not be used: {exc}.", True
+            except RevisionConflict:
+                error, retry = "That reminder changed while I was answering.", True
+            except OutdatedIntent:
+                error = "A newer change already updated that reminder, so I left it alone."
+            except InvalidTransition as exc:
+                error = f"That reminder is already {exc.current}, so it can't be changed that way."
             except Exception:
-                pass
-            await self.hub.send(
-                conversation_id,
-                {
-                    "type": "generation.failed",
-                    "session_id": conversation_id,
-                    "generation_id": ref.generation_id,
-                    "error": str(exc)[:300],
-                },
-            )
+                log.exception("turn crashed", extra={"generation_id": ref.generation_id})
+                error = "Something went wrong inside YUNO."
+            finally:
+                heartbeat.cancel()
+
+            log.info("attempt failed", extra={"generation_id": ref.generation_id, "error": error})
+            following = await asyncio.to_thread(self.store.fail_attempt, ref, error, retry)
+            if following is None:
+                await self._emit(ref, "generation.failed", error=error)
+                return
+            ref = following
+            live.text = ""
+            await self._emit(ref, "generation.reset", reason=error)
+            await asyncio.sleep(wait)
+
+    async def _heartbeat(self, ref: GenerationRef, owner: asyncio.Task | None) -> None:
+        """Show this worker is alive, and stop it once its attempt has been replaced elsewhere."""
+        while True:
+            await asyncio.sleep(HEARTBEAT_S)
+            try:
+                alive = await asyncio.to_thread(self.store.renew_attempt, ref)
+            except Exception:
+                log.warning("heartbeat failed", extra={"generation_id": ref.generation_id})
+                continue
+            if not alive and owner:
+                owner.cancel()
+                return
+
+    async def _attempt(self, ref: GenerationRef, live: Live, avoid: str | None, feedback: str | None) -> None:
+        context = await asyncio.to_thread(
+            build_context, self.store.db, ref.user_id, ref.conversation_id, ref.generation_id
+        )
+        history_chars = self._local_history_chars(context)
+        live.route = route = await self._choose(ref, context, live, avoid, history_chars)
+        await self._emit(
+            ref, "route.selected",
+            provider=route.provider, reason=route.reason, degraded=route.degraded,
+        )  # fmt: skip
+        if route.provider == "cloud":
+            provider, sent = self.cloud, cloud_safe_context(context)
+        else:
+            provider, sent = self.local, fit_history(context, history_chars)
+        if provider is None:
+            raise ProviderError("No model is set up to answer this. Start Ollama, or allow cloud")
+
+        now = agent.local_now(sent.timezone)
+        usage, started = Usage(), time.monotonic()
+        first_token: int | None = None
+        pieces: list[str] = []
+        visible = agent.JSONStringFieldStream()
+        try:
+            async for piece in provider.stream_text(
+                agent.build_prompt(sent, now, feedback),
+                max_tokens=self.settings.max_output_tokens,
+                schema=agent.output_schema(sent),
+                usage=usage,
+            ):
+                if first_token is None:
+                    first_token = _ms_since(started)
+                pieces.append(piece)
+                if text := visible.feed(piece):
+                    offset = len(live.text)
+                    live.text += text
+                    await self._emit(ref, "text.delta", offset=offset, text=text)
+            if route.provider == "local":
+                self.local_latency.append(_ms_since(started))
+        finally:
+            await asyncio.to_thread(
+                self.store.record_metrics,
+                ref,
+                AttemptMetrics(
+                    route.provider, provider.config.model, route.reason,
+                    first_token, _ms_since(started), usage.input_tokens, usage.output_tokens,
+                ),
+            )  # fmt: skip
+
+        plan = agent.parse_outcome("".join(pieces), sent, now)
+        if plan.notes:
+            log.info("proposal corrected", extra={"generation_id": ref.generation_id,
+                                                  "notes": list(plan.notes)})  # fmt: skip
+        await asyncio.to_thread(self.store.commit, ref, plan.outcome, sent.shows_private)
+        await self._emit(ref, "generation.completed", response=plan.outcome.response)
+
+    def _local_history_chars(self, context: Context) -> int:
+        s = self.settings
+        spare = s.local_context_tokens - s.max_output_tokens - PROMPT_OVERHEAD_TOKENS
+        messages = sum(len(str(item["text"])) for item in context.messages)
+        return max(0, int(spare * CHARS_PER_TOKEN) - messages)
+
+    async def _choose(
+        self,
+        ref: GenerationRef,
+        context: Context,
+        live: Live,
+        avoid: str | None,
+        history_chars: int,
+    ) -> Route:
+        user = await asyncio.to_thread(self.store.settings, ref.user_id)
+        cloud_allowed = bool(user["cloud_enabled"]) and self.cloud is not None
+        if cloud_allowed:
+            day_ago = self.store.clock() - 86_400_000
+            used = await asyncio.to_thread(self.store.cloud_attempts_since, day_ago)
+            cloud_allowed = used < self.settings.cloud_daily_limit
+        health = await self.local.health() if self.local else None
+        local_ok = health is not None and health.ok
+        cloud_ok = cloud_allowed and not context.private
+        live.can_switch = False
+        if avoid == "local" and cloud_ok:
+            return Route("cloud", "The local model failed, so I switched to cloud.", True)
+        if avoid == "cloud" and local_ok:
+            return Route("local", "The cloud model failed, so I switched to local.", True)
+        route = choose_route(
+            private=context.private,
+            local_available=local_ok,
+            cloud_available=cloud_allowed,
+            complexity=complexity_score(" ".join(str(m["text"]) for m in context.messages)),
+            cloud_enabled=bool(user["cloud_enabled"]),
+            context_chars=context.size,
+            local_context_chars=history_chars,
+            local_latency_ms=int(median(self.local_latency)) if self.local_latency else None,
+        )
+        live.can_switch = cloud_ok if route.provider == "local" else local_ok
+        if route.provider == "local" and not local_ok:
+            live.route = route
+            raise ProviderError(health.detail if health else "The local model is switched off")
+        return route
+
+
+def _ms_since(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)

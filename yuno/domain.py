@@ -11,6 +11,7 @@ Five separate identities, from widest to narrowest:
 
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from enum import StrEnum
@@ -32,19 +33,57 @@ class ActionStatus(StrEnum):
     SCHEDULED = "scheduled"
     DELIVERING = "delivering"
     DELIVERED = "delivered"
+    COMPLETED = "completed"
     CANCELLED = "cancelled"
     FAILED = "failed"
 
 
 ACTION_TRANSITIONS: dict[ActionStatus, frozenset[ActionStatus]] = {
-    ActionStatus.SCHEDULED: frozenset({ActionStatus.DELIVERING, ActionStatus.CANCELLED}),
-    ActionStatus.DELIVERING: frozenset(
-        {ActionStatus.SCHEDULED, ActionStatus.DELIVERED, ActionStatus.FAILED}
+    ActionStatus.SCHEDULED: frozenset(
+        {ActionStatus.DELIVERING, ActionStatus.CANCELLED, ActionStatus.COMPLETED}
     ),
-    ActionStatus.DELIVERED: frozenset(),
+    ActionStatus.DELIVERING: frozenset({ActionStatus.SCHEDULED, ActionStatus.DELIVERED, ActionStatus.FAILED}),
+    ActionStatus.DELIVERED: frozenset({ActionStatus.COMPLETED}),
+    ActionStatus.COMPLETED: frozenset(),
     ActionStatus.CANCELLED: frozenset(),
-    ActionStatus.FAILED: frozenset(),
+    # Retrying is safe: a failed delivery never wrote its notification.
+    ActionStatus.FAILED: frozenset({ActionStatus.SCHEDULED, ActionStatus.CANCELLED}),
 }
+
+# Words in the user's own message that authorise each kind of change. The model alone never can.
+CREATE_CUES = (
+    "remind me", "set a reminder", "set reminder", "make a reminder", "add a reminder",
+    "create a reminder", "schedule a reminder", "another reminder", "second reminder",
+    "separate reminder", "different reminder", "need a reminder", "want a reminder", "reminder to",
+    "reminder for", "reminder about", "reminder at", "remember to", "don't let me forget",
+    "do not let me forget", "alert me", "notify me", "ping me", "nudge me",
+)  # fmt: skip
+REVISE_CUES = (
+    "move", "change", "update", "correct", "reschedule", "instead", "actually", "earlier", "later",
+    "make it", "make that", "push", "postpone", "delay", "bring forward", "rename", "sorry", "i meant",
+    "edit", "shift",
+)  # fmt: skip
+CANCEL_CUES = (
+    "cancel", "delete", "remove", "drop", "don't remind", "do not remind", "stop reminding", "never mind",
+    "nevermind", "forget the reminder", "forget about the", "clear", "get rid of", "no longer need",
+    "don't need", "do not need", "scrap",
+)  # fmt: skip
+COMPLETE_CUES = (
+    "done", "complete", "finished", "completed", "mark it", "mark that", "mark the", "mark my", "i did", "i've done", "already did", "took care",
+)  # fmt: skip
+MEMORY_CUES = (
+    "remember", "don't forget", "do not forget", "i prefer", "my home city", "i live in", "i moved to",
+    "i work at", "i work for", "my name is", "call me", "i speak", "i am vegetarian", "i'm vegetarian",
+    "i am vegan", "i'm vegan", "i avoid", "i am based in", "i'm based in", "i don't eat", "i do not eat",
+    "forget", "from now on",
+)  # fmt: skip
+SEPARATE_CUES = ("separate", "another reminder", "second reminder", "different reminder")
+MEMORY_ATTRIBUTES = ("name", "home_city", "workplace", "diet", "language", "other")
+
+
+def has_cue(text: str, cues: tuple[str, ...]) -> bool:
+    folded = text.casefold().replace("\u2019", "'")
+    return any(re.search(rf"(?<!\w){re.escape(cue)}(?!\w)", folded) for cue in cues)
 
 
 class YunoError(Exception):
@@ -133,7 +172,23 @@ class CancelReminder:
     expected_revision: int
 
 
-ActionChange = CreateReminder | ReviseReminder | CancelReminder
+@dataclass(frozen=True)
+class CompleteReminder:
+    source_message_id: str
+    action_id: str
+    expected_revision: int
+
+
+@dataclass(frozen=True)
+class RetryReminder:
+    """Schedule a failed delivery again. Only the user's own control offers it, never the model."""
+
+    source_message_id: str
+    action_id: str
+    expected_revision: int
+
+
+ActionChange = CreateReminder | ReviseReminder | CancelReminder | CompleteReminder | RetryReminder
 
 
 @dataclass(frozen=True)
@@ -200,8 +255,7 @@ def validate_outcome(outcome: Outcome, inputs: dict[str, tuple[int, str]], trigg
         if (item.status is MessageStatus.REPLACED) != (item.replaced_by is not None):
             raise InvalidOutcome("replaced_by goes with status replaced, and only with it")
         if item.replaced_by is not None and (
-            item.replaced_by not in resolved
-            or inputs[item.replaced_by][0] <= inputs[item.message_id][0]
+            item.replaced_by not in resolved or inputs[item.replaced_by][0] <= inputs[item.message_id][0]
         ):
             raise InvalidOutcome("a message can only be replaced by a newer one resolved here")
         if (item.status is MessageStatus.ACTED) != (item.message_id in acting):
@@ -212,16 +266,17 @@ def validate_outcome(outcome: Outcome, inputs: dict[str, tuple[int, str]], trigg
     keys = [(fact.attribute, fact.topic) for fact in outcome.facts]
     if len(set(keys)) != len(keys):
         raise InvalidOutcome("a fact is written twice")
-    allowed_attributes = {"name", "home_city", "workplace", "diet", "language", "other"}
     for fact in outcome.facts:
-        if fact.attribute not in allowed_attributes:
+        if fact.attribute not in MEMORY_ATTRIBUTES:
             raise InvalidOutcome("unsupported memory attribute")
         if fact.attribute == "other" and not fact.topic.strip():
             raise InvalidOutcome("other memory facts require a topic")
-        fact_source = inputs[fact.source_message_id][1].casefold()
-        memory_cues = ("remember", "don't forget", "do not forget", "i prefer", "my home city", "i live in", "i moved to", "i work at", "my name is", "i speak", "i am vegetarian", "i am vegan", "i avoid meat", "i am based in", "forget")
-        if not any(cue in fact_source for cue in memory_cues):
-            raise InvalidOutcome("persistent memory requires an explicit memory request or stable profile statement")
+        if len(fact.topic) > 80:
+            raise InvalidOutcome("a memory topic cannot exceed 80 characters")
+        if not has_cue(inputs[fact.source_message_id][1], MEMORY_CUES):
+            raise InvalidOutcome(
+                "persistent memory requires an explicit memory request or stable profile statement"
+            )
         quote = _normalise(fact.quote)
         if not quote or quote not in _normalise(inputs[fact.source_message_id][1]):
             raise InvalidOutcome("a fact's quote is not in its source message")
@@ -239,15 +294,17 @@ def validate_outcome(outcome: Outcome, inputs: dict[str, tuple[int, str]], trigg
         raise InvalidOutcome("a reminder creation ordinal is duplicated")
 
     for change in outcome.actions:
-        source_text = inputs[change.source_message_id][1].casefold()
+        source_text = inputs[change.source_message_id][1]
+        if isinstance(change, RetryReminder):
+            raise InvalidOutcome("only the user's own control can retry a delivery")
+        if isinstance(change, CancelReminder) and not has_cue(source_text, CANCEL_CUES):
+            raise InvalidOutcome("cancelling a reminder requires a cancel instruction")
+        if isinstance(change, CompleteReminder) and not has_cue(source_text, COMPLETE_CUES):
+            raise InvalidOutcome("completing a reminder requires the user to say it is done")
         if isinstance(change, CreateReminder):
-            reminder_cues = ("remind me", "set a reminder", "make a reminder", "another reminder", "i need a reminder", "reminder to", "remember to", "don't let me forget", "do not let me forget", "alert me", "notify me")
-            if not any(cue in source_text for cue in reminder_cues):
+            if not has_cue(source_text, CREATE_CUES):
                 raise InvalidOutcome("creating a reminder requires an explicit reminder instruction")
-            if change.separate and not any(
-                cue in inputs[change.source_message_id][1].casefold()
-                for cue in ("separate", "another reminder", "second reminder", "different reminder")
-            ):
+            if change.separate and not has_cue(source_text, SEPARATE_CUES):
                 raise InvalidOutcome("separate reminders require an explicit user instruction")
             if not change.title.strip() or len(change.title) > 200:
                 raise InvalidOutcome("a reminder needs a title of at most 200 characters")
@@ -260,8 +317,7 @@ def validate_outcome(outcome: Outcome, inputs: dict[str, tuple[int, str]], trigg
             except (ZoneInfoNotFoundError, ValueError) as exc:
                 raise InvalidOutcome("reminder timezone must be a valid IANA timezone") from exc
         if isinstance(change, ReviseReminder):
-            revision_cues = ("move", "change", "update", "correct", "reschedule", "instead", "actually", "earlier", "later")
-            if not any(cue in source_text for cue in revision_cues):
+            if not has_cue(source_text, REVISE_CUES):
                 raise InvalidOutcome("revising a reminder requires a correction instruction")
             if change.expected_revision < 1:
                 raise InvalidOutcome("reminder revision must be positive")

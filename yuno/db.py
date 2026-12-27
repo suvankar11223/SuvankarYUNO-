@@ -30,6 +30,7 @@ class Database:
         conn.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_ms)}")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("PRAGMA secure_delete = ON")  # deleted user data is overwritten, not unlinked
         return conn
 
     @contextmanager
@@ -43,13 +44,15 @@ class Database:
             conn.close()
 
     @contextmanager
-    def write(self) -> Iterator[sqlite3.Connection]:
+    def write(self, foreign_keys: bool = True) -> Iterator[sqlite3.Connection]:
         """Take the write lock up front, so nothing can change between a check and its write.
 
         Never call a model, the network or anything slow inside this block.
         """
         conn = self.connect()
         try:
+            if not foreign_keys:  # only a table rebuild in migrate(); has no effect after BEGIN
+                conn.execute("PRAGMA foreign_keys = OFF")
             self._begin_immediate(conn)
             yield conn
             conn.execute("COMMIT")
@@ -86,14 +89,18 @@ class Database:
         for number, file in enumerate(files, start=1):
             if int(file.name[:4]) != number:
                 raise RuntimeError(f"migration numbering has a gap at {file.name}")
-            with self.write() as conn:
+            script = file.read_text(encoding="utf-8")
+            rebuild = script.startswith("-- foreign_keys: off")
+            with self.write(foreign_keys=not rebuild) as conn:
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
                 if version > len(files):
                     raise RuntimeError(f"database version {version} is newer than this code")
                 if version >= number:
                     continue
-                for statement in _statements(file.read_text(encoding="utf-8")):
+                for statement in _statements(script):
                     conn.execute(statement)
+                if rebuild and conn.execute("PRAGMA foreign_key_check").fetchone():
+                    raise RuntimeError(f"{file.name} left a broken reference; nothing was changed")
                 conn.execute(f"PRAGMA user_version = {number}")
         return len(files)
 
