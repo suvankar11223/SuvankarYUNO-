@@ -1,0 +1,6 @@
+{
+  "claudeMdExcludes": ["**/.references/**"],
+  "permissions": {
+    "deny": ["Edit(/.references/**)"]
+  }
+}

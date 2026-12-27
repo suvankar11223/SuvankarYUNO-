@@ -1,0 +1,25 @@
+# Upstream engineering references; restore with docs/engineering/fetch-references.sh
+/.references/
+
+# Local Claude Code overrides
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local databases
+*.db
+*.db-wal
+*.db-shm

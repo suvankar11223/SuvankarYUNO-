@@ -1,0 +1,8 @@
+.references/
+.claude/
+.git/
+.venv/
+.env
+.env.*
+*.db*
+tests/
