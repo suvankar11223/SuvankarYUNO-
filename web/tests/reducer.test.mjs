@@ -181,3 +181,17 @@ test("a stored message whose answer was lost is shown once", () => {
   s = load(s, { transcript: [message("m1")] });
   assert.equal(conv(s).outbox.length, 0);
 });
+
+test("the timeline holds only reported steps, once each, and ends with the reply", () => {
+  const ev = (type, extra = {}) => ({ type, session_id: "c", generation_id: "g1", revision: 1, ...extra });
+  let s = { ...emptyState(), current: "c" };
+  const events = [ev("turn.accepted"), ev("generation.phase", { phase: "memory" }), ev("route.selected", { provider: "local" }),
+    ev("text.delta", { offset: 0, text: "Hi" }), ev("text.delta", { offset: 2, text: "!" }), ev("generation.phase", { phase: "checking" }),
+    ev("generation.phase", { phase: "saving" }), ev("generation.completed", { response: "Hi!" }), ev("text.delta", { offset: 3, text: "late" })];
+  events.forEach((event, at) => { s = reduce(s, { type: "socket.event", event, at }); });
+  const { run } = conversationOf(s);
+  assert.deepEqual(run.steps.map((x) => x.name), ["thinking", "memory", "model", "streaming", "checking", "saving", "completed"]);
+  assert.equal(run.done, true);
+  s = reduce(s, { type: "socket.event", at: 20, event: { ...ev("turn.accepted"), generation_id: "g2", revision: 2 } });
+  assert.deepEqual(conversationOf(s).run.steps.map((x) => x.name), ["thinking"]);
+});

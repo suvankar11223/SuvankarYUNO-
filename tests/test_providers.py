@@ -165,5 +165,45 @@ def test_closing_the_stream_closes_the_connection():
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await asyncio.wait_for(closed.wait(), 2)
+        await provider.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_health_deduplicates_concurrent_probes_and_recovers_after_outage():
+    async def scenario():
+        calls = 0
+        healthy = False
+
+        def handler(request):
+            nonlocal calls
+            calls += 1
+            if not healthy:
+                raise httpx.ConnectError("down", request=request)
+            return httpx.Response(200, json={"models": [{"name": "m"}]})
+
+        provider = make(OllamaProvider, handler)
+        results = await asyncio.gather(*(provider.health() for _ in range(5)))
+        assert calls == 1 and all(not r.ok for r in results)
+
+        # Cached while healthy=False; forget_health() allows immediate recovery.
+        assert not (await provider.health()).ok and calls == 1
+        healthy = True
+        provider.forget_health()
+        assert (await provider.health()).ok and calls == 2
+        await provider.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_http_client_sets_connection_limits_and_closes_cleanly():
+    async def scenario():
+        def up_handler(request):
+            return httpx.Response(200, json={"models": [{"name": "m"}]})
+
+        up = make(OllamaProvider, up_handler)
+        async with up._client() as client:
+            assert (await up.health()).ok
+        assert client.is_closed
 
     asyncio.run(scenario())

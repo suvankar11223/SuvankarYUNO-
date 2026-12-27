@@ -71,3 +71,30 @@ def test_private_derived_assistant_history_never_enters_cloud_context(store, use
     context = build_context(store.db, user, conversation, next_turn.generation.generation_id)
     safe = cloud_safe_context(context)
     assert all("Atlas" not in str(item.get("content", "")) for item in safe.history)
+
+
+def test_relevant_facts_are_prioritized_within_budget(store, user_conversation, monkeypatch):
+    from yuno import context as ctx_mod
+    from yuno.domain import FactWrite, MessageStatus, Outcome, Resolution
+
+    monkeypatch.setattr(ctx_mod, "FACT_CHARS", 35)
+    user, conversation = user_conversation
+    for idx, (attr, topic, val) in enumerate(
+        [
+            ("other", "coffee", "black coffee"),
+            ("other", "music", "classical guitar"),
+            ("home_city", "", "Pune"),
+        ]
+    ):
+        acc = store.accept_message(user, conversation, f"rel-{idx:03d}", f"Remember {topic} {val}")
+        store.commit(
+            acc.generation,
+            Outcome(
+                "Saved.",
+                [Resolution(acc.message_id, MessageStatus.ANSWERED)],
+                facts=[FactWrite(acc.message_id, attr, f"Remember {topic} {val}", val, topic)],
+            ),
+        )
+    turn = store.accept_message(user, conversation, "rel-ask", "What coffee do I drink?")
+    built = ctx_mod.build_context(store.db, user, conversation, turn.generation.generation_id)
+    assert [f["value"] for f in built.facts] == ["black coffee"]

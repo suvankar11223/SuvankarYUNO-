@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 
 from yuno.db import Database
@@ -91,7 +92,10 @@ def build_context(db: Database, user_id: str, conversation_id: str, generation_i
         ],
         history=history,
         facts=_within(
-            [{"attribute": r[0], "topic": r[1], "value": r[2], "private": bool(r[3])} for r in facts],
+            _rank_facts(
+                [{"attribute": r[0], "topic": r[1], "value": r[2], "private": bool(r[3])} for r in facts],
+                [str(r[2]) for r in rows],
+            ),
             FACT_CHARS,
             "attribute", "topic", "value",
         ),
@@ -108,6 +112,24 @@ def build_context(db: Database, user_id: str, conversation_id: str, generation_i
         timezone=user_row[0] if user_row else "UTC",
         earlier=earlier,
     )  # fmt: skip
+
+
+def _rank_facts(facts: list[Item], message_texts: list[str]) -> list[Item]:
+    """Prioritise facts whose attribute, topic, or value overlaps the current messages."""
+    query = {w for text in message_texts for w in re.findall(r"\w+", text.casefold()) if len(w) > 2}
+    if not query or len(facts) <= 1:
+        return facts
+
+    def score(item: Item) -> int:
+        words = set(
+            re.findall(
+                r"\w+",
+                f"{item['attribute']} {item['topic']} {item['value']}".replace("_", " ").casefold(),
+            )
+        )
+        return len(query & words)
+
+    return sorted(facts, key=score, reverse=True)
 
 
 def _within(items: list[Item], budget: int, *keys: str) -> list[Item]:

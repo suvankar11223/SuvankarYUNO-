@@ -171,10 +171,6 @@ class GenerationActive(YunoError):
     """The conversation already has an active generation."""
 
 
-class TooManyReplies(YunoError):
-    """This user already has the maximum number of active replies running."""
-
-
 class InvalidOutcome(YunoError):
     """The proposed outcome is inconsistent. Never retry it unchanged."""
 

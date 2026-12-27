@@ -2,6 +2,12 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "yuno",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "run.ps1"],
+      "port": 8000
+    },
+    {
       "name": "yuno-fake-model",
       "runtimeExecutable": ".venv\\Scripts\\python.exe",
       "runtimeArgs": ["scripts/dev_fake.py"],

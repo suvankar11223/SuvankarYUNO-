@@ -61,6 +61,13 @@ class EventHub:
         sockets = tuple(self.clients.get(user_id, ()))
         await asyncio.gather(*(self._send_one(user_id, socket, event) for socket in sockets))
 
+    async def close_user(self, user_id: str) -> None:
+        for websocket in tuple(self.clients.get(user_id, ())):
+            self.remove(user_id, websocket)
+            with suppress(Exception):
+                async with asyncio.timeout(SEND_TIMEOUT_S):
+                    await websocket.close(code=1000)
+
     async def _send_one(self, user_id: str, websocket: Any, event: dict[str, Any]) -> None:
         try:
             async with asyncio.timeout(SEND_TIMEOUT_S):
@@ -144,6 +151,9 @@ class Orchestrator:
         await asyncio.gather(*tasks, return_exceptions=True)
         self.tasks.clear()
         self.running.clear()
+        for provider in (self.local, self.cloud):
+            if provider is not None and hasattr(provider, "aclose"):
+                await provider.aclose()
 
     async def forget_user(self, user_id: str) -> None:
         """Stop this user's work before their data is erased."""
@@ -266,6 +276,7 @@ class Orchestrator:
         self, ref: GenerationRef, live: Live, avoid: str | None, feedback: str | None
     ) -> tuple[agent.Plan, bool]:
         """One model call. Returns the checked proposal, and whether the model was shown private data."""
+        await self._emit(ref, "generation.phase", phase="memory")
         context = await asyncio.to_thread(
             build_context, self.store.db, ref.user_id, ref.conversation_id, ref.generation_id
         )
@@ -336,6 +347,7 @@ class Orchestrator:
                 ),
             )  # fmt: skip
 
+        await self._emit(ref, "generation.phase", phase="checking")
         plan = agent.parse_outcome("".join(pieces), sent, now)
         if plan.notes:
             log.info("proposal corrected", extra={"generation_id": ref.generation_id,
@@ -343,6 +355,7 @@ class Orchestrator:
         return plan, sent.shows_private
 
     async def _finish(self, ref: GenerationRef, plan: agent.Plan, shows_private: bool) -> None:
+        await self._emit(ref, "generation.phase", phase="saving")
         await asyncio.to_thread(self.store.commit, ref, plan.outcome, shows_private)
         await self._emit(ref, "generation.completed", response=plan.outcome.response)
 

@@ -2,75 +2,38 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
-  <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#eef0f2" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#26292d" media="(prefers-color-scheme: dark)">
-  <meta name="description" content="An assistant you can interrupt. It keeps reminders and remembers what you tell it.">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f7f6f3">
+  <meta name="description" content="A personal workspace with an assistant you can interrupt. It keeps reminders and remembers what you tell it.">
   <title>YUNO</title>
+  <script src="/static/theme.js"></script>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/static/css/workspace.css">
+  <link rel="stylesheet" href="/static/css/views.css">
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
+  <a class="skip button" href="#main" id="skip">Skip to content</a>
   <div class="app" id="app">
-    <header class="side" id="side">
-      <p class="brand">YUNO</p>
-      <button type="button" class="nav-button only-narrow" id="open-conversations" data-panel="conversations" data-icon="list" aria-label="Conversations" title="Conversations"></button>
-      <button type="button" class="nav-button" id="new-conversation" data-icon="compose" aria-label="New conversation" title="New conversation"><span class="nav-label">New conversation</span></button>
-      <nav class="history" aria-labelledby="history-title">
-        <h2 id="history-title">Conversations</h2>
-        <ul id="history"></ul>
-      </nav>
-      <nav class="tools" aria-label="Workspace">
-        <button type="button" class="nav-button" data-panel="reminders" data-icon="bell" aria-label="Reminders" title="Reminders"><span class="nav-label">Reminders</span><span class="nav-count" id="open-count" aria-hidden="true"></span></button>
-        <button type="button" class="nav-button" data-panel="memory" data-icon="bookmark" aria-label="Memory" title="Memory"><span class="nav-label">Memory</span></button>
-        <button type="button" class="nav-button" data-panel="activity" data-icon="pulse" aria-label="Activity" title="Activity"><span class="nav-label">Activity</span></button>
-        <button type="button" class="nav-button" data-panel="settings" data-icon="sliders" aria-label="Settings" title="Settings"><span class="nav-label">Settings</span></button>
-      </nav>
-    </header>
-
-    <main class="main" id="main">
-      <h1 class="visually-hidden">Conversation with YUNO</h1>
-      <div class="banners" id="banners"></div>
-      <div class="scroller" id="scroller">
-        <div class="column" id="skeleton">
-          <p class="visually-hidden">Loading your conversation</p>
-          <div class="ghost ghost-message"></div>
+    <aside class="side" id="side" aria-label="Sidebar"></aside>
+    <div class="frame">
+      <header class="topbar" id="topbar"></header>
+      <div id="banners"></div>
+      <section class="due" id="due" aria-label="Reminders that are due" hidden></section>
+      <main class="main" id="main" tabindex="-1">
+        <div class="view page" id="skeleton">
+          <p class="visually-hidden">Loading your workspace</p>
+          <div class="ghost ghost-block"></div>
           <div class="ghost"></div>
           <div class="ghost"></div>
           <div class="ghost ghost-short"></div>
         </div>
-        <section class="column welcome" id="welcome" hidden>
-          <h2>Ask, plan, or set a reminder</h2>
-          <p>You can change your mind while YUNO is replying. Send another message and it drops the old reply and follows the new one.</p>
-          <p id="examples-label">Try one of these:</p>
-          <ul class="examples" id="examples" aria-labelledby="examples-label"></ul>
-        </section>
-        <ol class="column transcript" id="transcript" hidden></ol>
-      </div>
-      <div class="dock">
-        <button type="button" class="button jump" id="jump" hidden>Go to the latest message</button>
-        <section class="due" id="due" aria-label="Reminders that are due" hidden></section>
-        <form class="composer" id="composer">
-          <textarea id="prompt" rows="1" aria-label="Message YUNO" aria-describedby="hint" placeholder="Message YUNO" maxlength="8000" enterkeyhint="send"></textarea>
-          <div class="composer-row">
-            <button type="button" class="toggle" id="private" aria-pressed="false" data-icon="lock"><span>Private</span></button>
-            <p class="hint" id="hint"></p>
-            <button type="button" class="button" id="stop" data-icon="stop" hidden><span>Stop</span></button>
-            <button type="submit" class="button button-primary" id="send" data-icon="send" aria-describedby="hint"><span>Send</span></button>
-          </div>
-        </form>
-      </div>
-    </main>
-
-    <aside class="panel" id="panel" aria-labelledby="panel-title" hidden>
-      <header class="panel-head">
-        <h2 id="panel-title" tabindex="-1"></h2>
-        <button type="button" class="nav-button icon-only" id="panel-close" data-icon="close" aria-label="Close panel" title="Close panel"></button>
-      </header>
-      <div class="panel-body" id="panel-body"></div>
-    </aside>
+      </main>
+      <nav class="tabs" id="tabs" aria-label="Workspace"></nav>
+    </div>
   </div>
   <div class="visually-hidden" id="live" role="status" aria-live="polite"></div>
   <noscript>YUNO needs JavaScript.</noscript>

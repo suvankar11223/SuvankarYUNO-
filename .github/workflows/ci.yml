@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, yuno-hardening]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e406233cba5e2b # v5.6.0
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: "requirements*.txt"
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m compileall -q yuno
+      - run: python -m ruff check yuno tests scripts
+      - run: python -m pyright
+      - run: python -m pytest --ignore=tests/test_live_model.py --ignore=tests/test_e2e.py --timeout=180 -q
+      - run: python scripts/evaluate.py
+
+  frontend-quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - run: node --check web/app.js web/dom.js web/net.js web/reducer.js web/time.js web/transcript.js web/views/activity.js web/views/memory.js web/views/settings.js
+      - run: node --test web/tests/*.mjs
+
+  browser-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [python-quality, frontend-quality]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e406233cba5e2b # v5.6.0
+        with:
+          python-version: "3.13"
+          cache: "pip"
+          cache-dependency-path: "requirements*.txt"
+      - run: python -m pip install -r requirements-dev.txt playwright==1.66.1
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m pytest tests/test_e2e.py -q
+
+  docker-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [python-quality, frontend-quality]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build and smoke-test container
+        run: |
+          docker build -t yuno:ci-test .
+          docker run -d --name yuno-ci -p 127.0.0.1:8000:8000 -e YUNO_ENABLE_LOCAL=0 yuno:ci-test
+          trap 'docker rm -f yuno-ci >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8000/health/ready; then exit 0; fi
+            sleep 1
+          done
+          docker logs yuno-ci
+          exit 1

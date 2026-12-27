@@ -13,6 +13,7 @@ from yuno.domain import (
     ActionStatus,
     CancelReminder,
     CompleteReminder,
+    ContextLimitExceeded,
     CreateReminder,
     FactWrite,
     GenerationActive,
@@ -71,7 +72,10 @@ class Protocol(RuleBasedStateMachine):
 
     @rule(chat=st.integers(0, 1))
     def accept(self, chat):
-        sent = self.store.accept_message(self.user, self.chats[chat], self._id(), TEXT)
+        try:
+            sent = self.store.accept_message(self.user, self.chats[chat], self._id(), TEXT)
+        except ContextLimitExceeded:
+            return
         self.refs.append(sent.generation)
         self.newest[self.chats[chat]] = sent.generation.generation_id
 

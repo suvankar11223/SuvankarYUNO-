@@ -1,0 +1,76 @@
+/* YUNO design tokens. Every colour, size and duration in the interface comes from here.
+
+   Warm paper greys, and one accent: the blue pencil an editor uses for corrections. It marks only what
+   you can change or have just changed, so it stays rare. Each colour is written once as (light, dark). */
+
+:root {
+  color-scheme: light dark;
+
+  /* Surfaces */
+  --page: light-dark(#ffffff, #1c1b19);
+  --side: light-dark(#f7f6f3, #22211e);
+  --raised: light-dark(#ffffff, #272522);
+  --fill: light-dark(#f4f2ee, #292724);
+  --hover: light-dark(rgb(60 52 36 / 0.055), rgb(255 246 230 / 0.055));
+  --selected: light-dark(rgb(60 52 36 / 0.09), rgb(255 246 230 / 0.095));
+
+  /* Text */
+  --ink: light-dark(#2c2a26, #e8e5df);
+  --muted: light-dark(#68645b, #a8a399);
+
+  /* Lines: hairline between things, line-strong around quiet controls, edge where a boundary must be seen */
+  --line: light-dark(#ebe8e2, #34312d);
+  --line-strong: light-dark(#dbd7ce, #47433d);
+  --edge: light-dark(#8e887c, #7f796f);
+
+  /* The pencil */
+  --accent: light-dark(#3353a3, #a9bdf2);
+  --accent-hover: light-dark(#27417f, #c1d0f8);
+  --accent-soft: light-dark(#ecf0f9, #2a3044);
+  --on-accent: light-dark(#ffffff, #17203a);
+
+  /* Meaning, never decoration */
+  --danger: light-dark(#a5322a, #f0a69d);
+  --danger-soft: light-dark(#fbeeec, #3d2825);
+  --on-danger: light-dark(#ffffff, #3b0f0b);
+  --good: light-dark(#37764f, #8cc7a2);
+  --scrim: light-dark(rgb(44 42 38 / 0.28), rgb(0 0 0 / 0.5));
+  --shadow: 0 0 0 1px var(--line), 0 8px 28px light-dark(rgb(60 52 36 / 0.1), rgb(0 0 0 / 0.38));
+
+  /* Type */
+  --sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, "Helvetica Neue", "Noto Sans", sans-serif;
+  --display: "Segoe UI Variable Display", "Segoe UI", -apple-system, "Helvetica Neue", "Noto Sans", sans-serif;
+  --mono: "Cascadia Code", "Cascadia Mono", ui-monospace, "SF Mono", Consolas, monospace;
+  --t-small: 0.8125rem;   /* 13: labels, metadata */
+  --t-base: 0.9063rem;    /* 14.5: controls, lists */
+  --t-read: 1.0313rem;    /* 16.5: anything read as prose */
+  --t-head: 1.125rem;     /* 18: section headings */
+  --t-title: 1.875rem;    /* 30: one per page */
+
+  /* Space, in steps of 4 */
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px; --s12: 48px; --s16: 64px;
+
+  /* Shape: small for marks, control for buttons and rows, surface for things that float */
+  --r-small: 4px; --r-control: 6px; --r-surface: 10px;
+
+  /* Sizes */
+  --control: 32px;
+  --side-width: 248px;
+  --read-width: 720px;
+  --page-width: 860px;
+  --topbar: 48px;
+
+  /* Motion: only transform and opacity, always interruptible */
+  --quick: 120ms ease-out;
+  --settle: 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Layers */
+  --z-bar: 1; --z-float: 10; --z-tip: 20;
+}
+
+[data-theme="light"] { color-scheme: light; }
+[data-theme="dark"] { color-scheme: dark; }
+
+/* Fingers need more room than a mouse. */
+@media (pointer: coarse), (max-width: 719px) { :root { --control: 44px; } }
+@media (max-width: 719px) { :root { --t-title: 1.625rem; } }

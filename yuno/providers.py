@@ -5,6 +5,7 @@ The orchestrator owns retries and fallback, so an adapter makes exactly one requ
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
@@ -14,7 +15,7 @@ import httpx
 
 from yuno.config import Settings, load
 
-HEALTH_TTL_S = 10.0
+HEALTH_TTL_S = 60.0
 Messages = list[dict[str, str]]
 
 
@@ -62,12 +63,19 @@ class _HttpProvider:
         self.timeout = httpx.Timeout(timeout, connect=3.0)
         self.transport = transport
         self._health: tuple[float, Health] | None = None
+        self._health_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
 
-    def _client(self, timeout: httpx.Timeout | float) -> httpx.AsyncClient:
+    def _client(self, timeout: httpx.Timeout | float | None = None) -> httpx.AsyncClient:
         # trust_env=False: a proxy setting must not reroute private prompts off this machine.
         return httpx.AsyncClient(
-            timeout=timeout, transport=self.transport, trust_env=self.config.api_key is not None
+            timeout=self.timeout if timeout is None else timeout,
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            transport=self.transport,
+            trust_env=self.config.api_key is not None,
         )
+
+    async def aclose(self) -> None:
+        return None
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -89,9 +97,15 @@ class _HttpProvider:
     async def health(self) -> Health:
         """Cached briefly, so routing stays cheap and an outage is noticed within seconds."""
         now = time.monotonic()
-        if self._health is None or now - self._health[0] > HEALTH_TTL_S:
-            self._health = (now, await self._probe())
-        return self._health[1]
+        if self._health is not None and now - self._health[0] <= HEALTH_TTL_S:
+            return self._health[1]
+        loop = asyncio.get_running_loop()
+        lock = self._health_locks.setdefault(loop, asyncio.Lock())
+        async with lock:
+            now = time.monotonic()
+            if self._health is None or now - self._health[0] > HEALTH_TTL_S:
+                self._health = (now, await self._probe())
+            return self._health[1]
 
     def forget_health(self) -> None:
         self._health = None
@@ -193,10 +207,10 @@ class OllamaProvider(_HttpProvider):
         try:
             async with self._client(2.0) as client:
                 response = await client.get(self.config.base_url + "/api/tags")
-                response.raise_for_status()
-                models = response.json()["models"]
-                names = {str(item["name"]) for item in models}
-                remote = {str(item["name"]) for item in models if item.get("remote_host")}
+            response.raise_for_status()
+            models = response.json()["models"]
+            names = {str(item["name"]) for item in models}
+            remote = {str(item["name"]) for item in models if item.get("remote_host")}
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return Health(False, "Ollama is not running")
         if model not in names and f"{model}:latest" not in names:

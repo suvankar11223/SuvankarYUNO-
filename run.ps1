@@ -15,4 +15,4 @@ if (Test-Path '.env') {
 & $python -m pip install -r requirements.txt
 if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
 Write-Host 'Starting YUNO at http://127.0.0.1:8000' -ForegroundColor Green
-& $python -m uvicorn yuno.api:app --host 127.0.0.1 --port 8000 --workers 1
+& $python -m uvicorn yuno.api:app --host 127.0.0.1 --port 8000 --workers 1 --ws-max-size 16384

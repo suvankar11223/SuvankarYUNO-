@@ -12,12 +12,17 @@ for name in ("OPENROUTER_API_KEY", "YUNO_ENV"):
     os.environ.pop(name, None)
 
 import pytest
+from hypothesis import settings
 
 from tests.fakes import RecordingHub
 from yuno.config import load
 from yuno.db import Database
 from yuno.orchestrator import Orchestrator
 from yuno.store import Store
+
+# Property tests check results, not speed. A busy machine must not fail them.
+settings.register_profile("yuno", deadline=None)
+settings.load_profile("yuno")
 
 
 @pytest.fixture

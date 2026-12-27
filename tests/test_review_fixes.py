@@ -71,7 +71,8 @@ def test_migration_restores_privacy_labels_lost_by_an_old_version(tmp_path, monk
             ('a2', 1, 'u', 'Tea', 9, 'UTC', 'plain', 'g2');
         COMMIT;
         INSERT INTO memory_facts (user_id, attribute, topic, status, value, quote, source_message_id,
-            generation_id, created_at) VALUES ('u', 'other', 'meds', 'current', 'HIV', 'q', 'secret', 'g1', 1),
+            generation_id, created_at)
+        VALUES ('u', 'other', 'meds', 'current', 'HIV', 'q', 'secret', 'g1', 1),
             ('u', 'diet', '', 'current', 'vegan', 'q', 'plain', 'g2', 1);
     """)
     raw.close()

@@ -62,6 +62,13 @@ export class EventSocket {
     addEventListener("offline", () => this.socket?.close());
   }
 
+  disconnect() {
+    clearTimeout(this.timer);
+    const old = this.socket;
+    this.socket = null;
+    old?.close();
+  }
+
   reconnect() {
     clearTimeout(this.timer);
     const old = this.socket;

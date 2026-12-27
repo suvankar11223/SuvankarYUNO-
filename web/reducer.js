@@ -11,10 +11,11 @@ export function emptyConversation() {
     loaded: false,
     needsSync: false,
     transcript: [],
-    active: null, // {generation_id, revision, turn_id, text, route, notice}
+    active: null, // {generation_id, revision, turn_id, text, route, phase, notice}
     finished: null, // a completed reply that the transcript does not hold yet
     interrupted: [], // partial replies that ended early, kept on screen for a moment
     failure: null, // {generation_id, error}
+    run: null, // what the server reported about the newest reply: {generation_id, steps: [{name, at}], done}
     outbox: [], // messages this tab sent that the transcript does not hold yet
   };
 }
@@ -54,7 +55,10 @@ export function reduce(state, action) {
     }
     case "socket.event":
       if (!action.event.session_id) return state;
-      return update(state, action.event.session_id, (c) => applyEvent(c, action.event));
+      return update(state, action.event.session_id, (c) => {
+        const after = applyEvent(c, action.event);
+        return after === c ? c : { ...after, run: recordStep(c, after, action.event, action.at) };
+      });
     case "workspace.updated": {
       const { reminders = state.reminders, facts = state.facts, settings = state.settings } = action;
       return { ...state, reminders, facts, settings, workspaceEpoch: state.workspaceEpoch + 1 };
@@ -118,7 +122,7 @@ function begin(c, { generation_id, revision, turn_id = null }) {
   const cleared = { ...c, interrupted: c.interrupted.filter((r) => r.kind === "redirected") };
   return {
     ...setAside(cleared, "redirected"),
-    active: { generation_id, revision, turn_id, text: "", route: null, notice: null },
+    active: { generation_id, revision, turn_id, text: "", route: null, phase: null, notice: null },
     revision,
     finished: null,
     failure: null,
@@ -146,6 +150,23 @@ function endStopped(c, generation_id) {
   return { ...setAside(c, "stopped"), epoch: c.epoch + 1, needsSync: true };
 }
 
+const STEP_OF_EVENT = {
+  "turn.accepted": "thinking", "route.selected": "model", "text.delta": "streaming", "generation.reset": "again",
+  "generation.completed": "completed", "generation.failed": "failed", "generation.stopped": "stopped",
+};
+const LAST_STEPS = ["completed", "failed", "stopped", "interrupted"];
+
+/** The steps of the newest reply, exactly as events announced them. Nothing is inferred or filled in. */
+function recordStep(before, after, e, at) {
+  const name = e.type === "generation.phase" ? e.phase : STEP_OF_EVENT[e.type];
+  let { run } = after;
+  if (after.active && run?.generation_id !== after.active.generation_id)
+    run = { generation_id: after.active.generation_id, steps: [], done: false };
+  if (!name || !run || run.done || run.generation_id !== e.generation_id || run.steps.at(-1)?.name === name) return run;
+  const step = { name, at, detail: e.type === "route.selected" ? e.provider : e.reason ?? e.error ?? null };
+  return { ...run, steps: [...run.steps, step], done: LAST_STEPS.includes(name) };
+}
+
 function applyEvent(c, e) {
   // A few events carry no revision. They can still only end the generation they name.
   if (e.revision === undefined) {
@@ -161,7 +182,7 @@ function applyEvent(c, e) {
     case "turn.accepted":
       return { ...c, needsSync: true, active: { ...c.active, text: "", turn_id: e.turn_id ?? c.active.turn_id } };
     case "route.selected":
-      return { ...c, active: { ...c.active, route: { provider: e.provider, reason: e.reason } } };
+      return { ...c, active: { ...c.active, phase: "model", route: { provider: e.provider, reason: e.reason } } };
     case "text.delta": {
       const { text } = c.active;
       if (e.offset === text.length) return { ...c, active: { ...c.active, text: text + e.text } };
@@ -169,8 +190,10 @@ function applyEvent(c, e) {
       if (text.slice(e.offset, e.offset + e.text.length) === e.text) return c;
       return { ...c, needsSync: true };
     }
+    case "generation.phase":
+      return { ...c, active: { ...c.active, phase: e.phase } };
     case "generation.reset":
-      return { ...c, epoch: c.epoch + 1, active: { ...c.active, text: "", route: null, notice: e.reason } };
+      return { ...c, epoch: c.epoch + 1, active: { ...c.active, text: "", route: null, phase: null, notice: e.reason } };
     case "generation.completed": {
       const { generation_id, turn_id, route } = c.active;
       return { ...c, ...ended, interrupted: redirectedGone, finished: { generation_id, turn_id, route, text: e.response } };
@@ -256,7 +279,7 @@ export function transcriptItems(c) {
         type: "unanswered",
         key: `u:${m.id}`,
         count: c.transcript.filter((x) => x.status === "pending").length,
-        error: c.failure?.error ?? null,
+        error: c.failure?.error ?? m.error ?? null,
       });
     }
   }

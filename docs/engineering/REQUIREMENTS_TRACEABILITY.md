@@ -1,0 +1,20 @@
+# YUNO — Requirements Traceability Matrix (Phase Zero)
+
+Status vocabulary: **Verified** (implemented + passing automated evidence), **Implemented / Insufficiently Tested** (code exists, tests fail/missing/unrun), **Partially Implemented**, **Missing**, **Not Applicable**.
+
+| Req / Phase | Requirement | Architecture / Module | Automated Test / Evidence | Status |
+|---|---|---|---|---|
+| **P1.A** | Interruption intelligence: generation IDs, stale rejection, fencing, atomic commit | `yuno/domain.py`, `yuno/store.py` (`_check_current`, `commit`), `yuno/orchestrator.py` | `test_orchestrator.py`, `test_store.py`, `scripts/evaluate.py` (5/5 interruption), `Turn.tla` | **Verified** |
+| **P1.B** | Execution lifecycle: explicit states, bounded retries, timeouts, idempotency | `yuno/store.py` (`accept_message`, `fail_attempt`), `yuno/orchestrator.py` | `test_store.py`, `test_providers.py`, `scripts/evaluate.py` (5/5 concurrency) | **Verified** |
+| **P1.C** | Process restart & worker lease recovery without duplicate side effects | `yuno/store.py` (`settle_expired`, `claim_due`, `release_expired_claims`), `yuno/dispatcher.py` | `test_restart.py` (**1 failed**: torn read in `_state()`), `scripts/evaluate.py` (6/6 recovery), `Reminder.tla` | **Implemented / Insufficiently Tested** |
+| **P1.D** | Action safety: cue authorization, validation, audit events | `yuno/domain.py`, `yuno/agent.py`, `0004_product.sql` (`action_events`) | `test_agent.py` (82 passed), `test_store_product.py` | **Verified** |
+| **P1.E** | Concurrency/quota caps (`MAX_REPLIES_PER_USER`, `MAX_LOCAL_REPLIES`, stalled-WS close, slow-commit timeout) | `yuno/domain.py`, `yuno/orchestrator.py`, `yuno/api.py` | `tests/test_review_fixes.py` (**collection error**: `TooManyReplies` missing) | **Partially Implemented** |
+| **P2** | Local inference (Ollama), health checks, schema, deterministic routing, privacy fail-closed | `yuno/providers.py`, `yuno/routing.py`, `yuno/config.py`, `yuno/privacy.py` | `test_routing.py`, `test_providers.py`, `test_privacy_outbound.py`; Ollama daemon offline here | **Implemented / Insufficiently Tested** |
+| **P3** | Memory: provenance, timestamps, `user_seq` ordering, correction, deletion | `yuno/store.py` (`_apply_fact`), `yuno/migrations/0001–0004.sql` | `test_store.py`, `test_store_product.py`, `test_agent.py` | **Verified** |
+| **P3** | Memory export (JSON export of user messages, facts, reminders) | Missing endpoint in `yuno/api.py` / `yuno/store.py` | None | **Missing** |
+| **P4** | Context budget, prompt fitting (`fit_context`), deduplication, token telemetry | `yuno/context.py`, `yuno/agent.py` (`prompt_tokens`, `fit_context`) | `test_context.py`, `test_agent.py`; token savings benchmark not yet recorded | **Implemented / Insufficiently Tested** |
+| **P5** | Security: signed cookie, origin/host checks, rate limits, CSP, no secret logging | `yuno/api.py` (`Guard`), `yuno/security.py`, `yuno/logs.py` | `test_security.py`, `test_api.py`; `test_review_fixes.py` static-path & control-secret tests blocked | **Partially Implemented** |
+| **P6** | Agent Control Room: live state, route, model, context budget, tokens, retries, accessible UI | `web/panels.js`, `web/app.js`, `web/reducer.js`, `yuno/api.py` | `web/tests/*.mjs` (21 passed), `test_e2e.py` (**4 failed**), missing live context/state timeline | **Partially Implemented** |
+| **P7** | Dev-only failure injection facility | Not implemented | None | **Missing** |
+| **P8** | Frozen eval dataset (125 cases), property tests, TLA+ & mutation testing | `evals/cases.jsonl`, `scripts/evaluate.py`, `tests/test_properties.py`, `verification/*.tla`, `verification/mutants.py` | `evaluate.py` (25/25 engine); `mutants.py` & `test_properties.py` need current run | **Implemented / Insufficiently Tested** |
+| **P9** | Production engineering: CI, lint, typecheck, config alignment, docs | `.gitlab-ci.yml`, `pyproject.toml`, `.env.example`, `docs/engineering/*` | `pyright` (0 errors), `ruff` (9 errors), `.env.example` mismatch, stale docs | **Partially Implemented** |

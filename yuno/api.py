@@ -73,6 +73,8 @@ open_sockets: Counter[str] = Counter()  # including those still shaking hands
 messages_limit = security.RateLimiter(30)
 changes_limit = security.RateLimiter(120)
 accounts_limit = security.RateLimiter(30)
+ws_limit = security.RateLimiter(60)
+ws_connect_limit = security.RateLimiter(30)
 
 RequestId = Annotated[str, Field(min_length=8, max_length=100)]
 Title = Annotated[str, Field(min_length=1, max_length=200)]
@@ -157,7 +159,12 @@ ConversationId = Annotated[str | None, Query(max_length=64)]
 
 def _same_origin(origin: str | None, host: str | None) -> bool:
     """Browsers always send Origin on these requests. Its absence means a non-browser client."""
-    return not origin or urlsplit(origin).netloc == host
+    if not origin:
+        return True
+    parsed = urlsplit(origin)
+    if settings.production and parsed.scheme != "https":
+        return False
+    return parsed.netloc == host
 
 
 def _set_identity(response: Response, user_id: str, conversation_id: str) -> None:
@@ -326,12 +333,14 @@ async def index() -> FileResponse:
 
 
 @app.get("/health")
+@app.get("/health/live")
 async def health() -> dict[str, str]:
     """Liveness: the process answers."""
     return {"status": "ok"}
 
 
 @app.get("/ready")
+@app.get("/health/ready")
 async def ready(response: Response) -> dict[str, object]:
     """Readiness: the database is writable. Models are reported, but their absence is not fatal."""
 
@@ -380,8 +389,9 @@ async def bootstrap(request: Request, response: Response, body: Bootstrap | None
 
 
 async def _state(user_id: str, conversation_id: str) -> dict[str, object]:
+    active = await asyncio.to_thread(store.active_generation, user_id, conversation_id)
     state = await asyncio.to_thread(store.workspace_state, user_id, conversation_id)
-    active = state["active"]
+    state["active"] = active
     if isinstance(active, dict):
         live = engine.live.get(str(active["generation_id"]))
         active["text"] = live.text if live else ""
@@ -527,8 +537,11 @@ async def change_settings(body: SettingsChange, who: Changing):
 async def delete_account(body: DeleteAccount, who: Changing, response: Response):
     await engine.forget_user(who[0])
     await asyncio.to_thread(store.delete_user, who[0])
-    await hub.send(who[0], {"type": "workspace.changed"})  # other tabs find the account gone
-    response.delete_cookie(security.COOKIE)
+    await hub.send(who[0], {"type": "account.deleted"})  # other tabs find the account gone
+    await hub.close_user(who[0])
+    response.delete_cookie(
+        security.COOKIE, httponly=True, samesite="strict", secure=settings.production
+    )
     return {"deleted": True}
 
 
@@ -541,37 +554,52 @@ async def websocket(websocket: WebSocket):
     if (
         not who
         or not _same_origin(websocket.headers.get("origin"), websocket.headers.get("host"))
+        or not ws_connect_limit.allow(who[0])
         or open_sockets[who[0]] >= MAX_SOCKETS_PER_USER
     ):
         await websocket.close(code=1008)
         return
+    try:
+        active = await asyncio.to_thread(store.active_generation, who[0], who[1])
+    except NotFound:
+        await websocket.close(code=1008)
+        return
     open_sockets[who[0]] += 1  # before the handshake, which other handshakes can overtake
     try:
-        await _serve_socket(websocket, *who)
+        await _serve_socket(websocket, *who, active)
     finally:
         open_sockets[who[0]] -= 1
         if not open_sockets[who[0]]:
             del open_sockets[who[0]]
 
 
-async def _serve_socket(websocket: WebSocket, user_id: str, conversation_id: str) -> None:
+async def _serve_socket(
+    websocket: WebSocket, user_id: str, conversation_id: str, active: dict[str, object] | None
+) -> None:
     await websocket.accept()
     # Subscribe before the snapshot. The other order would lose events between the two.
     await hub.add(user_id, websocket)
     try:
-        active = await asyncio.to_thread(store.active_generation, user_id, conversation_id)
         await websocket.send_json(
             {"type": "session.snapshot", "session_id": conversation_id, "active": active}
         )
         while True:
+            async with asyncio.timeout(120):
+                raw = await websocket.receive_text()
+            if len(raw) > 4096:
+                await websocket.close(code=1009)
+                return
+            if not ws_limit.allow(user_id):
+                await websocket.close(code=1008)
+                return
             try:
-                event = json.loads(await websocket.receive_text())
+                event = json.loads(raw)
             except (ValueError, KeyError):
                 await websocket.close(code=1003)
                 return
             if isinstance(event, dict) and event.get("type") == "ping":
                 await websocket.send_json({"type": "pong"})
-    except (WebSocketDisconnect, NotFound, RuntimeError):
+    except (WebSocketDisconnect, NotFound, RuntimeError, TimeoutError):
         pass
     finally:
         hub.remove(user_id, websocket)

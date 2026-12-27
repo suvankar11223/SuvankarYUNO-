@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = ["tests/test_store.py", "tests/test_regressions.py", "tests/test_store_product.py", "tests/test_orchestrator.py",  # noqa: E501
-         "tests/test_privacy_outbound.py", "tests/test_properties.py"]  # fmt: skip
+         "tests/test_privacy_outbound.py", "tests/test_properties.py", "tests/test_agent.py"]  # fmt: skip
 MUTANTS = {
     "commit without the generation fence": (
         "store.py", "            _check_current(conn, ref)\n\n            inputs = {", "\n            inputs = {"),  # noqa: E501
@@ -33,6 +33,11 @@ MUTANTS = {
         "orchestrator.py", "if current and current.revision >= ref.revision:", "if False:"),
     "stop cancels whatever is running": (
         "orchestrator.py", "if running and running.generation_id == generation_id:", "if running:"),
+    "abandoned create still commits": (
+        "agent.py", "self.notes.append(\"refused create: cancelled by a later message\")\n            return", "pass"),
+    "forget request may save a fact": (
+        "agent.py", "asked = requests(self.texts[index], MEMORY_CUES) and not requests(self.texts[index], (\"forget\",))",
+        "asked = requests(self.texts[index], MEMORY_CUES)"),
 }  # fmt: skip
 
 

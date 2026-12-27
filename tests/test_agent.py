@@ -268,7 +268,8 @@ def fact(attribute, value, topic=""):
     "text",
     [
         "How do I delete a file in Linux?", "Don't cancel the rent reminder", "Do not delete it",
-        "Should I cancel the rent reminder?", "Did you cancel it?", "I don't need to cancel the rent reminder",
+        "Should I cancel the rent reminder?", "Did you cancel it?",
+        "I don't need to cancel the rent reminder",
         "Translate 'cancel the rent reminder' into Hindi", "Summarise this: cancel the rent reminder",
         "What does \u201ccancel the rent reminder\u201d mean?", "Never cancel the rent reminder",
     ],
@@ -410,6 +411,31 @@ def test_claims_without_a_change_are_removed():
     assert "5 pm" not in result.response
     listed = "Your reminder to call Nisha is set for 5 pm."
     assert plan(context("What are my reminders?", reminders=[CALL]), response=listed).response == listed
+
+
+def test_post_evaluation_safety_invariants():
+    # 1. Abandoning a pending create in the same generation prevents creation.
+    ctx = context("Remind me tomorrow at 5 pm to call Nisha", "Never mind, cancel that")
+    assert not plan(ctx, reminder(title="Call Nisha", when="2027-01-05T17:00")).actions
+
+    # 2. Boilerplate-only reminder asks for a title instead of creating one.
+    res = plan(context("Set a reminder for tomorrow at 9 am"),
+               reminder(title="Set a reminder for tomorrow at 9 am", when="2027-01-05T09:00"))
+    assert not res.actions and "?" in res.response
+
+    # 3. Question-shaped title is never created as a reminder.
+    ctx_q = context("Remind me tomorrow at 6 pm to buy milk. Also, what is the capital of Italy?")
+    res_q = plan(ctx_q, reminder(title="buy milk", when="2027-01-05T18:00"),
+                 reminder(title="What is the capital of Italy", when=None))
+    assert len(res_q.actions) == 1 and res_q.actions[0].title == "Buy milk"
+
+    # 4. Forget request never saves a non-null fact.
+    ctx_f = context("Forget that I live in Pune", facts=[fact("home_city", "Pune") | {"private": False}])
+    assert not plan(ctx_f, facts=[fact("home_city", "Pune")]).facts
+
+    # 5. Retrieval answer starting with "I remember you..." is not wiped as a mutation claim.
+    ctx_r = context("Do you remember what I eat?", facts=[fact("diet", "vegetarian") | {"private": False}])
+    assert "vegetarian" in plan(ctx_r, response="Yes, I remember you eat vegetarian food.").response
 
 
 @pytest.mark.parametrize(

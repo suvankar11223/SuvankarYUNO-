@@ -221,6 +221,7 @@ class _Reading:
         self.questions: list[str] = []
         self.asked: set[str] = set()  # messages that need an answer from the user
         self.notes: list[str] = []
+        self.refused_values: list[str] = []
 
     def plan(self, response: str, reminders: list[dict], facts: list[dict]) -> Plan:
         for item in reminders[:MAX_CHANGES]:
@@ -229,22 +230,31 @@ class _Reading:
             self._fact(item)
         if not (self.changes or self.facts or self.questions) and _CLAIMS.search(response):
             self._finish_what_was_claimed()
+        elif not facts and not self.facts and self.changes:
+            self._recover_plain_facts()
         acted = {change.source_message_id for change in self.changes}
         return Plan(
             Outcome(self._response(response, acted), self._resolutions(acted), self.changes, self.facts),
             tuple(self.notes),
         )
 
+    def _recover_plain_facts(self) -> None:
+        for attribute, pattern in _PLAIN_FACTS.items():
+            for text in reversed(self.texts):
+                if (
+                    requests(text, MEMORY_CUES)
+                    and not requests(text, ("forget",))
+                    and (said := pattern.search(text))
+                ):
+                    self._fact({"attribute": attribute, "value": said[1]})
+                    break
+
     def _finish_what_was_claimed(self) -> None:
         """A small model sometimes says "I'll remind you" and leaves the change out, or gets the value
         wrong. If the user plainly asked, take it from their words instead."""
         if self._newest(CREATE_CUES) is not None:
             self._create({}, "", alone=True)
-        for attribute, pattern in _PLAIN_FACTS.items():
-            for text in reversed(self.texts):
-                if requests(text, MEMORY_CUES) and (said := pattern.search(text)):
-                    self._fact({"attribute": attribute, "value": said[1]})
-                    break
+        self._recover_plain_facts()
 
     # --- Reminders ---
 
@@ -279,7 +289,9 @@ class _Reading:
             self._create(item, title, alone)  # correcting a request not yet carried out
             return
         if target is None:
-            if op == "complete":  # "I'm done with work" is not about a reminder
+            if op == "cancel" and create is not None and source > create and not self.context.reminders:
+                self.notes.append("cancelled pending reminder request")
+            elif op == "complete":  # "I'm done with work" is not about a reminder
                 self.notes.append("refused complete: no reminder was named")
             elif not self.context.reminders:
                 self._ask(source, "I can't find an open reminder to change.")
@@ -334,6 +346,16 @@ class _Reading:
         return later
 
     def _create(self, item: dict, title: str, alone: bool) -> None:
+        raw_title = title
+        if raw_title and (
+            "?" in raw_title
+            or re.match(r"^(?:what|who|where|when|why|how)\b", raw_title.strip(), re.I)
+            or (requests(raw_title, MEMORY_CUES) and not requests(raw_title, CREATE_CUES))
+        ):
+            self.notes.append("refused create: title is a question or memory statement")
+            return
+        if title and has_cue(title, CREATE_CUES):
+            title = _task(title)
         source = self._request_for(title)
         if source is None:
             newest = self._newest(CREATE_CUES)
@@ -343,6 +365,12 @@ class _Reading:
                 return
             source, title = newest, _task(self.texts[newest])  # the user's words, not the model's
             self.notes.append("took the title from the user's message")
+        if any(
+            requests(t, (*CANCEL_CUES, "never mind", "nevermind", "forget it"))
+            for t in self.texts[source + 1 :]
+        ):
+            self.notes.append("refused create: cancelled by a later message")
+            return
         if not title:
             self._ask(source, "What should I remind you about?")
             return
@@ -404,7 +432,10 @@ class _Reading:
     def _when(self, item: dict, times: tuple[datetime, ...], source: int, title: str) -> datetime | None:
         """The one time the user's words support. The model may choose between times, not add one."""
         if len(times) > 1:
-            times = tuple(t for t in times if t.strftime("%Y-%m-%dT%H:%M") == str(item.get("when"))[:16])
+            when = str(item.get("when") or "")
+            when = when.replace("<tomorrow>", (self.now + timedelta(days=1)).strftime("%Y-%m-%d"))
+            when = when.replace("<same day>", self.now.strftime("%Y-%m-%d"))
+            times = tuple(t for t in times if t.strftime("%Y-%m-%dT%H:%M") == when[:16])
         if len(times) != 1 and REPEATS.search(self.texts[source].casefold()):
             self._ask(source, "I can't repeat reminders yet, only set one at a time. "
                               f"When should I remind you about “{title}” once?")  # fmt: skip
@@ -473,6 +504,13 @@ class _Reading:
         if attribute not in MEMORY_ATTRIBUTES:
             self.notes.append("refused a fact: unknown attribute")
             return
+        if (
+            attribute == "name"
+            and topic
+            and not any(_states("name", str(value or ""), t) for t in self.texts)
+        ):
+            attribute = "other"
+            topic = topic if "name" in topic.casefold() else f"{topic} name"
         if attribute != "other":
             topic = ""
         elif not topic:
@@ -483,10 +521,11 @@ class _Reading:
         value = " ".join(str(value).split())[:500]
         for index in range(len(self.texts) - 1, -1, -1):
             quote = _evidence(self.texts[index], value)
-            asked = requests(self.texts[index], MEMORY_CUES)
+            asked = requests(self.texts[index], MEMORY_CUES) and not requests(self.texts[index], ("forget",))
             if quote and asked and _states(attribute, value, self.texts[index]):
                 break
         else:
+            self.refused_values.append(value)
             self.notes.append("refused a fact: the user did not say it or ask to keep it")
             return
         if any((f.attribute, f.topic) == (attribute, topic) for f in self.facts):
@@ -514,6 +553,18 @@ class _Reading:
         lists = self.context.reminders and self._newest(tuple(c for cs in _CUES.values() for c in cs)) is None
         claims = _CLAIMS.search(response) or (_STATE.search(response) and not lists)
         about_reminders = claims and re.search(r"\bremind", response, re.I)
+        personal_q = any(
+            re.search(r"\b(?:my|where do i|who am i|what do i|do you remember)\b", t, re.I)
+            for t in self.texts
+        )
+        if (
+            personal_q
+            and not self.context.facts
+            and not self.facts
+            and any(v.casefold() in response.casefold() for v in self.refused_values if len(v) > 2)
+        ):
+            self.notes.append("replaced a reply that stated an unknown fact")
+            response = "I don't know that yet — you haven't told me."
         if claims and not self.changes and (not self.facts or about_reminders):
             self.notes.append("replaced a reply that claimed a change nobody made")
             response = "" if self.questions or self.facts else (
@@ -545,8 +596,9 @@ class _Reading:
 
 _CLAIMS = re.compile(
     r"\bi(?:'ve| have|'ll| will)?(?: just| now)? (?:set|created?|scheduled?|added?|saved?|updated?|"
-    r"cancel+(?:ed)?|moved?|rescheduled?|deleted?|removed?|noted|remind you|remember (?:that|this|to|your|you)|"
-    r"make a note)\b",
+    r"cancel+(?:ed)?|moved?|rescheduled?|deleted?|removed?|noted|remind you|"
+    r"remember (?:that|this|to)\b|make a note)\b"
+    r"|\b(?:i've|i have|i'll|i will) remember\b",
     re.I,
 )
 # Also a truthful way to describe a reminder that exists, so it counts only when a change was asked for.

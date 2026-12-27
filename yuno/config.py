@@ -59,6 +59,8 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     cloud_url = url("YUNO_CLOUD_BASE_URL", "https://openrouter.ai/api/v1")
     cloud_model = env.get("YUNO_CLOUD_MODEL") or "openrouter/free"
     cloud_key = env.get("OPENROUTER_API_KEY") or None
+    if production and cloud_key and urlsplit(cloud_url).scheme != "https":
+        raise ConfigError("YUNO_CLOUD_BASE_URL must use https in production")
     is_free = cloud_model == "openrouter/free" or cloud_model.endswith(":free")
     if cloud_key and not is_free and env.get("YUNO_ALLOW_PAID_CLOUD") != "1":
         raise ConfigError(

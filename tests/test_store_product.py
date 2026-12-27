@@ -90,6 +90,50 @@ def test_forgetting_erases_the_value_from_every_version(store, user_conversation
         assert {tuple(r) for r in conn.execute("SELECT value, quote FROM memory_facts")} == {(None, None)}
 
 
+def test_each_version_of_a_fact_says_what_it_did(store, user_conversation):
+    user, _ = user_conversation
+
+    def tell(n, value):
+        store.user_command(user, f"control-{n:04}", FactWrite("", "home_city", value or "", value), "x")
+
+    def kinds():
+        return [f["kind"] for f in reversed(store.activity(user)["facts"])]
+
+    for n, value in enumerate(("Pune", "Mumbai", "Mumbai")):
+        tell(n, value)
+    assert kinds() == ["saved", "corrected", "repeated"]
+    (fact,) = store.memory_feed(user)
+    assert (fact["corrections"], fact["versions"], fact["kind"]) == (1, 3, "repeated")
+    tell(3, None)
+    assert kinds() == ["erased", "erased", "erased", "forgotten"]
+    tell(4, "Delhi")  # a new start, not a correction of what was forgotten
+    assert kinds() == ["erased", "erased", "erased", "forgotten", "saved"]
+    (fact,) = store.memory_feed(user)
+    assert (fact["corrections"], fact["versions"]) == (0, 1)
+    stranger = store.create_user("UTC")
+    assert store.activity(stranger)["facts"] == [] == store.memory_feed(stranger)
+
+
+def test_the_trail_tells_an_edit_from_a_recovery_and_a_retry(store, user_conversation):
+    user, conversation = user_conversation
+    clock = [LATER]
+    store.clock = lambda: clock[0]
+    action = create(store, user, conversation, due=LATER)
+    store.user_command(user, "control-0001", ReviseReminder("", action.id, 1, title="Edited"), "edit")
+    for _ in range(MAX_CLAIMS):
+        assert store.claim_due()  # and the worker dies
+        clock[0] += 10_000_000
+        store.release_expired_claims()
+    store.user_command(user, "control-0002", RetryReminder("", action.id, 2), "retry")
+    steps = [(e["before"], e["status"]) for e in reversed(store.activity(user)["events"])]
+    assert steps[:4] == [
+        (None, "scheduled"), ("scheduled", "scheduled"),
+        ("scheduled", "delivering"), ("delivering", "scheduled"),
+    ]  # fmt: skip
+    assert steps[-2:] == [("delivering", "failed"), ("failed", "scheduled")]
+    assert store.reminder_feed(user)[0]["before"] == "failed"
+
+
 def test_controls_are_scoped_to_their_owner(store, user_conversation):
     user, conversation = user_conversation
     action = create(store, user, conversation)
@@ -295,3 +339,28 @@ def test_migration_keeps_existing_data(tmp_path, monkeypatch):
     assert len(store.activity("u")["events"]) == 2
     with database.read() as conn:
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_every_conversation_is_listed_and_cut_text_says_so(store, user_conversation):
+    user, conversation = user_conversation
+    store.accept_message(user, conversation, "request-long-1", "x" * 200, True)
+    for _ in range(60):
+        store.create_conversation(user)
+    listed = store.conversations(user)
+    assert len(listed) == 61
+    assert next(c["title"] for c in listed if c["id"] == conversation) == "x" * 80 + "…"
+    [run] = store.activity(user)["runs"]
+    assert run["message"] == "x" * 120 + "…"
+    assert run["is_private"] is True
+
+
+def test_a_failed_message_keeps_its_reason(store, user_conversation):
+    """The page can say after a reload why there is no answer."""
+    user, conversation = user_conversation
+    accepted = store.accept_message(user, conversation, "request-fail-1", "Hello", False)
+    store.fail_attempt(accepted.generation, "The model took too long.", False)
+    [message] = store.transcript(user, conversation)
+    assert message["error"] == "The model took too long."
+    store.abandon_pending(user, conversation)
+    [message] = store.transcript(user, conversation)
+    assert message["error"] is None
