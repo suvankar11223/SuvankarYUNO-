@@ -139,7 +139,7 @@ See [known limitations](docs/engineering/KNOWN_LIMITATIONS.md) and the [security
 | [Architecture](ARCHITECTURE.md) | Components, message lifecycle and security boundaries |
 | [Design decisions](docs/engineering/architecture-decisions.md) | What was chosen, what was rejected and why |
 | [Verification matrix](docs/engineering/verification-matrix.md) | Which test proves which behaviour |
-| [Demo script](DEMO_SCRIPT.md) | A five-minute walkthrough |
+| [Demo script](docs/engineering/DEMO_SCRIPT.md) | A short walkthrough |
 | [Configuration](docs/CONFIGURATION.md) · [Testing](docs/TESTING.md) · [Deployment](docs/engineering/DEPLOYMENT_GUIDE.md) | Running it yourself |
 | [Product experience](docs/product-experience/FINAL_PRODUCT_REVIEW.md) | Interface design and accessibility |
 
