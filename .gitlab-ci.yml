@@ -1,0 +1,15 @@
+stages: [verify]
+
+verify:
+  stage: verify
+  image: python:3.13-slim
+  before_script:
+    - python -m pip install --no-cache-dir -r requirements-dev.txt
+  script:
+    - python -m compileall -q yuno
+    - python -m pytest -q
+    - |
+      if command -v node >/dev/null 2>&1; then node --check web/app.js; fi
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'

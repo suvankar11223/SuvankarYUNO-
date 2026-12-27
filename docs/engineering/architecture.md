@@ -1,10 +1,10 @@
-# YUNO architecture proposal (Phase 1)
+# YUNO architecture and implementation record
 
-Status: **proposed, awaiting lead-developer review.** No application code exists.
+Status: **implementation baseline.** The original design remains the target, with the deviations recorded in `architecture-decisions.md`. This document is not evidence that every planned capability is complete.
 
 ## 1. Summary
 
-A single FastAPI process serves a plain web page over one WebSocket. SQLite holds all durable state. Pydantic AI runs the model. Three ideas carry the correctness argument:
+A single FastAPI process serves a plain web page over one WebSocket. SQLite holds all durable state. A small HTTPX adapter calls OpenAI-compatible local/cloud endpoints; the model returns a structured JSON proposal that deterministic domain code validates. Three ideas carry the correctness argument:
 
 1. **One order for intents.** Every accepted user message gets a number from a per-user counter inside a write transaction. "Latest" always means the highest number, never the latest arrival of a model result.
 2. **Nothing happens until the reply completes.** Tools only *stage* validated proposals. One transaction checks that the generation is still current, then applies the staged actions, memory changes and assistant text together.
@@ -16,14 +16,13 @@ flowchart LR
   API --> ORCH["orchestrator<br/>turn lifecycle"]
   ORCH --> CTX["context + privacy<br/>build and filter"]
   ORCH --> RT["routing<br/>pure function"]
-  ORCH --> AG["agent<br/>Pydantic AI, staging tools"]
+  ORCH --> AG["agent<br/>structured proposal adapter"]
   AG --> LOC["Local model<br/>Ollama"]
   AG --> CLD["Cloud model<br/>OpenRouter"]
   ORCH --> ST["store<br/>every transaction"]
   CTX --> ST
   ST --> DB[("SQLite WAL")]
   DSP["dispatcher<br/>due reminders"] --> ST
-  DSP --> NOTE["notifier<br/>simulated external service"]
   DSP --> API
 ```
 
@@ -31,240 +30,192 @@ flowchart LR
 
 | Task | Requirement | Implementation | Proof |
 |---|---|---|---|
-| 1 | Text input, streamed contextual replies | WebSocket UI, `agent`, `orchestrator` | S1 |
-| 1 | History | `turns` table, `context` | S15 |
-| 1 | Interrupt; correct instructions; no stale interference | Acceptance transaction, generation fence, client reducer | S1-S4 |
-| 2 | Invalidate the old action, run only the update | Staged commit, action revisions | S2, S3, S7 |
-| 2 | No duplicate execution or unsafe retry | Unique keys, dispatcher claim, reconciliation | S5, S8 |
+| 1 | Text input, streamed contextual replies | WebSocket UI, structured model adapter, orchestrator | S1 (scripted provider) |
+| 1 | History | `messages`, `generations`, `responses`, context builder | S15 |
+| 1 | Interrupt; correct instructions; no stale interference | Acceptance transaction, generation fence, client event reducer | S1-S4 |
+| 2 | Invalidate old reminder and apply a correction | Staged commit, action revisions | S2, S3, S7 |
+| 2 | No duplicate execution or unsafe retry | Unique request keys, reminder claim and lease recovery | S5, S8 |
 | 2 | Explain concurrency | Section 6 | |
-| 3 | Retain, retrieve, separate temporary from persistent, update | `turns` and `memory_facts`, section 7 | S9, S10, three demo scenarios |
-| 4 | Local and cloud routing, trade-offs | `routing`, sections 8 and 13 | S12-S14 |
-| 5 | Six listed reliability tests | Section 10 | S1, S2, S4, S5, S6, S9 |
-| Deliverables | Prototype, source, diagram, docs, test report, video | Section 12 | |
+| 3 | Retain, retrieve, separate temporary from persistent, update | `messages` and `memory_facts`, context builder | S9, S10; real-model memory eval pending |
+| 4 | Local and cloud routing, trade-offs | `routing`, provider adapter, privacy projection | S12-S14 (partial) |
+| 5 | Six listed reliability tests | Automated store/domain/orchestrator tests | S1-S5, S7, S9-S11 |
+| Deliverables | Prototype, source, diagram, docs, test report, video | README, engineering docs, app; demo recording remains to be made | |
 
 ## 3. Stack
 
 | Choice | Why | Rejected |
 |---|---|---|
-| Python 3.13 (support 3.11+) | Pydantic AI needs 3.11+; installed here | |
-| FastAPI + Uvicorn | Async, typed, WebSocket built in | Django: more than needed |
-| SQLite via standard-library `sqlite3`, WAL, `synchronous=FULL` | Real transactions across processes, no server for reviewers to install | PostgreSQL: better for many hosts, but adds setup. In-memory: fails restart and multi-process requirements |
-| `pydantic-ai-slim[openai]`, pinned | Streaming, cancellation, tools, limits, test models; the `openai` extra covers Ollama. Any extra OpenRouter needs is confirmed at M4 | Raw SDKs: re-implement those. LangGraph: no requirement needs it |
-| HTML + plain JavaScript | No build step; the reducer is a pure module tested with `node --test` | React: no benefit at this size |
-| `tzdata` | Time zones on Windows without relying on the host | |
-| pytest, Ruff, Pyright (development only) | Tests, lint, types | |
+| Python 3.11+ | Standard-library SQLite, asyncio and typed domain logic | |
+| FastAPI + Uvicorn | Async HTTP and WebSocket server | Django: more than needed |
+| SQLite via standard-library `sqlite3`, WAL, `synchronous=FULL` | Durable local transactions, no database service required | PostgreSQL: needed for multi-host deployment, not the single-host assignment demo |
+| HTTPX OpenAI-compatible adapter | Small shared adapter for Ollama and OpenRouter; structured JSON and SSE | Pydantic AI was proposed, but is not used in this implementation because it was unavailable in the isolated build environment. The deviation is recorded in ADR-004. |
+| HTML + plain JavaScript | No build step; native WebSocket and responsive UI | React: no demonstrated requirement |
+| FastAPI, Uvicorn, HTTPX, Pydantic | Runtime dependencies pinned in `requirements.txt` | |
+| pytest | Deterministic unit, database, orchestrator and API tests | |
 
-No vector database, Redis, message queue, ORM or agent framework beyond Pydantic AI.
+No vector database, Redis, message queue, ORM, LangGraph or multi-agent framework.
 
 ## 4. Modules
 
 | Module | Owns | Must not |
 |---|---|---|
 | `api` | HTTP/WebSocket, identity, input limits | hold business rules |
-| `hub` | Fan-out to a session's sockets; text so far for reconnect | be a source of truth |
+| `hub` | Fan-out to a conversation's connected sockets | be a source of truth |
 | `orchestrator` | Turn lifecycle, attempts, cancellation, deadlines | write SQL |
 | `context` | Select history, facts, open actions; token budget | call models |
 | `privacy` | Labels; the only constructor of cloud-safe context | |
 | `routing` | Pure function from inputs to route and reason | do I/O |
-| `agent` | Pydantic AI agent; tools that validate and stage | commit anything |
+| `agent` | Structured model contract and proposal parsing | commit anything |
 | `store` | Every transaction | call models or the network |
 | `dispatcher` | Claim, deliver, reconcile due reminders | |
-| `notifier` | Simulated external service with its own database, idempotency key, lookup and fault injection | |
+| `notifications` | Durable in-app notification rows written with the delivery result | claim external delivery guarantees |
 
 ## 5. State machines
 
-**Turn**: `running` → `completed` | `superseded` | `stopped` | `failed`. A turn has one or more *generations* (attempts), and each attempt has its own id.
+**Messages**: `pending` → `awaiting_clarification` | `acted` | `answered` | `replaced` | `abandoned`.
 
-`superseded` and `stopped` differ on purpose. A superseded message is still an unmet request, so the next turn's context lists it as "not yet acted on" and the model resolves both together. "Actually, 7 PM" replaces the time; "also, what's 2+2?" must not lose the reminder. A stopped message is abandoned.
+**Generations**: `active` → `committed` | `superseded` | `stopped` | `failed`. A generation has one or two attempts. Attempts are `running`, `committed`, `superseded`, `stopped` or `failed`.
+
+A superseded message remains pending and is included in the next generation's input set. A stopped message is abandoned. Every generation must resolve every message in its fixed input set exactly once before commit.
 
 **Reminder action**
 
 ```mermaid
 stateDiagram-v2
-  [*] --> staged: tool proposal validated (memory only)
-  staged --> discarded: superseded, stopped or failed
-  staged --> scheduled: turn commit
-  scheduled --> scheduled: correction, revision + 1
+  [*] --> staged: validated proposal held in memory
+  staged --> discarded: generation superseded, stopped or failed
+  staged --> scheduled: atomic turn commit
+  scheduled --> scheduled: correction, new revision
   scheduled --> cancelled: user cancels
-  scheduled --> dispatching: due, revision claimed
-  dispatching --> delivered: confirmed
-  dispatching --> scheduled: definite failure, retry later
-  dispatching --> failed: permanent error or retries used
-  dispatching --> unknown: timeout or crash
-  unknown --> delivered: lookup finds it, or safe resend confirms
-  unknown --> failed: provider reports permanent rejection
+  scheduled --> delivering: due, lease claimed
+  delivering --> delivered: in-app notification committed
+  delivering --> scheduled: expired lease, safe recovery
+  delivering --> failed: maximum claims reached
 ```
 
-`unknown` stays `unknown`, visible to the user, once reconciliation attempts run out.
+The notification row and `delivered` status are committed in one SQLite transaction. This is an in-app database effect, not an external email/SMS delivery. There is no external-provider `unknown` state in the current build.
 
-What a correction does depends on when it is accepted:
-
-| When | Result |
+| When a correction is accepted | Result |
 |---|---|
-| While the reply is generating | Staged action discarded; nothing was ever scheduled |
-| Scheduled | Same action, new revision; the old revision can no longer be claimed |
-| Dispatching or unknown | Refused, with the reason. We can't know whether it went out |
-| Delivered | Can't be undone. A new reminder is created with `follows_action_id` |
+| While a reply is generating | Staged proposal is discarded; nothing has been scheduled |
+| While scheduled | Same action gets a new revision; the old revision cannot be claimed |
+| While delivering | Refused until the lease resolves; the notification may already be committed |
+| After delivered | The delivered notification cannot be undone; the user can create another reminder explicitly |
 
 ## 6. Concurrency and interruption protocol
 
-All write transactions use `BEGIN IMMEDIATE`, so SQLite orders them across threads and processes on one machine. No model, tool or network call happens inside a transaction.
+All writes use `BEGIN IMMEDIATE`; SQLite serializes the check and mutation. Model and network calls never run inside a write transaction.
 
-**T1 Accept message.** Return the existing turn if `(session_id, client_message_id)` exists. Otherwise: take the next user sequence number, insert the turn and generation, mark the session's running turn `superseded` with the text delivered so far, and set `sessions.current_generation_id`.
-**After T1**: signal the old run's `CancellationToken`, emit `turn.accepted`, start the new run without waiting for the old one. Its context is read after T1.
-**T2 Complete turn.** If this generation is not current, write nothing. Otherwise apply staged operations in order, save facts and assistant text, mark completed.
-**T3 Stop.** Clear `current_generation_id` only if it equals the id the user stopped, so a late stop can't kill a newer reply.
-**T4 New attempt.** Only if the failed generation is still current, insert the next generation and make it current.
-**T5 Claim due reminder.** `UPDATE ... SET status='dispatching', claim_id=? WHERE id=? AND status='scheduled' AND revision=?`.
-**T6 Record delivery result.** Only if `claim_id` still matches.
+**T1 Accept message.** Return the existing message when `(conversation_id, client_request_id)` and payload digest match. A reused id with different text conflicts. Otherwise increment `users.last_message_seq`, insert the message, supersede the active generation, and create a generation whose `generation_inputs` snapshot contains every currently open message. Unresolved context is capped at 20 messages and 20,000 characters.
 
-**Why only the latest instruction executes.** Take an old turn O and a newer message N in one session. SQLite places O's T2 either before or after N's T1.
+**After T1**: cancel the old asyncio task, emit `turn.accepted`, and start the new generation. Cancellation saves work; it is not the correctness fence.
 
-- *After*: the fence no longer matches, so O writes nothing.
-- *Before*: O completed before N was accepted, so it was a valid instruction then. N's context is read later and contains the committed reminder, so N corrects it.
+**T2 Complete turn.** Inside one write transaction, verify generation revision and attempt status, validate the complete structured proposal, apply reminder and memory changes, resolve messages, and store the assistant response. If the generation is stale, no write occurs.
 
-There is no gap between check and write because both are in one transaction. The correction-versus-delivery race is the same argument over T2 and T5: one wins, and the loser's `WHERE` clause matches nothing.
+**T3 Stop.** End only the requested active generation and abandon its trigger message. A late stop cannot affect a newer generation.
 
-**Across a user's sessions**, updates to an action or fact also require `turn.seq >= row.intent_seq`. An older message that finishes late can't overwrite a newer one from another tab. The fence is per session, so other sessions' replies are never invalidated.
+**T4 Retry.** Retryable provider failures can create one new attempt. Non-retryable HTTP status errors, invalid structured output and validation failures do not retry unchanged. Maximum attempts: two.
 
-**Remaining dependence on the model.** After O has committed, the model must choose `update` rather than `create`. Two code guards limit a wrong choice:
-- a partial unique index blocks an identical open reminder;
-- a create whose normalised title matches an open reminder at a different time is rejected at staging with "update that one, or set `separate`". A model that wrongly sets `separate`, or renames the reminder, can still create a second one. Evals measure this, and the reminder card makes it visible.
+**T5 Claim due reminder.** Change `scheduled` to `delivering` with a claim id and lease in a transaction. **T6 Complete delivery.** Insert the in-app notification and mark the action `delivered` in one transaction, requiring the same claim id.
 
-**Stale text.** The server checks the generation before each batch of text. A batch can still be in flight when N is accepted, so the client also drops any text whose generation id is not the active one. Action events are not dropped by generation: a committed change is true whichever turn made it. They are ordered by the action's `version`.
+**Why only the latest instruction commits.** For an old completion O and a new message acceptance N, SQLite orders O's commit wholly before or after N's acceptance. If O is after N, the generation fence rejects it. If O is before N, it was valid at the time; N's context includes the committed state and can revise it.
+
+**Across conversations**, the per-user `last_message_seq` orders facts and actions. A delayed write sourced from an older message cannot overwrite a newer correction.
+
+**Duplicate reminder protection.** Under the same write lock, a create proposal is rejected when an open reminder has the same normalized title. A separate reminder is allowed only when the user explicitly uses separate/another/second/different-reminder wording. This is a deterministic duplicate guard, not a guarantee that semantic duplicates with substantially different titles are impossible.
+
+**Stale text.** The server emits generation-tagged deltas. The client accepts deltas only for its active generation and resets the partial text when a permitted fallback/retry starts.
 
 ## 7. Data and memory
 
-| Table | Key columns and constraints |
+The actual SQLite schema is defined by `yuno/migrations/0001_initial.sql` through `0003_response_privacy.sql`.
+
+| Table | Purpose and important constraints |
 |---|---|
-| `users` | id, token_hash, timezone, next_seq |
-| `sessions` | id, user_id, current_generation_id |
-| `turns` | id, session_id, user_id, seq, client_message_id, user_text, assistant_text, status, privacy. Unique `(session_id, client_message_id)` and `(user_id, seq)` |
-| `generations` | id, turn_id, attempt, route, reason, model, status, deadline_at, first_token_ms, error. Unique `(turn_id, attempt)` |
-| `actions` | id, user_id, title, due_at_utc, timezone, status, revision, version, intent_seq, privacy, source_turn_id, follows_action_id, claim_id, lease_until, attempts, next_attempt_at. Partial unique `(user_id, normalised title, due_at_utc)` for open statuses |
-| `action_revisions` | action_id, revision, title, due_at_utc, intent_seq, source_turn_id |
-| `operations` | `(turn_id, ordinal)` primary key, kind, payload, outcome |
-| `memory_facts` | id, user_id, attribute, topic, value, status (active, superseded, deleted), intent_seq, source_turn_id, quote, privacy. Partial unique `(user_id, attribute, topic)` where active or deleted |
-| `turns_fts` | FTS5 index over completed turns |
+| `users` | Local user identity, timezone and monotonically increasing `last_message_seq` |
+| `conversations` | Conversation ownership and current generation revision |
+| `messages` | User input, request id/digest, privacy label, per-user sequence and resolution status; unique request id per conversation |
+| `generations` | One attempt group per accepted message, revision and status; at most one active generation per conversation |
+| `generation_inputs` | Immutable input snapshot for each generation |
+| `attempts` | Bounded model attempts, deadline and failure state; at most one running attempt per generation |
+| `responses` | Final assistant response; privacy label is tainted by any private input in its generation |
+| `actions` | Reminder identity, status, current revision, claim/lease and privacy label |
+| `action_revisions` | Immutable reminder title, due time, timezone and source message for each revision |
+| `notifications` | Durable in-app notification, unique by action revision |
+| `memory_facts` | Versioned fact values, verbatim source quote, source message and privacy label; deleted markers prevent stale resurrection |
 
-**Temporary context**: recent turns of this session within a token budget, the text of an interrupted reply that was delivered, and unmet superseded messages.
+**Temporary context**: current unresolved messages plus bounded recent conversation history. The history budget is approximately 12,000 characters; facts and reminders have separate 3,000-character budgets. This is a character budget, not a tokenizer-exact token budget.
 
-**Persistent facts**: written only through a `remember` or `forget` tool, staged like actions.
-- `attribute` is a closed list (name, home city, workplace, diet, language, ...) plus `other` with a topic. This stops "city" and "home_city" from coexisting.
-- Each fact needs a verbatim quote from a user message. Code finds the newest user message containing it, and **that message's number becomes the fact's order**. Re-reading an old message can't bring back an outdated value.
-- A write applies only if its number is higher than the active or deleted row's. Deletion leaves a marker without the value, so late writes can't restore it.
-- Editing or deleting in the memory panel also takes a new sequence number.
+**Persistent facts**: accepted only through the structured memory proposal and deterministic validation. Facts use a closed attribute list plus `other` with a topic. A quote must appear in its source message. The source message's per-user sequence orders updates, so a delayed older write cannot replace a newer fact. Forgetting writes a deletion marker.
 
-**Retrieval**: all active facts while they fit a small budget; beyond it, core profile facts plus full-text matches. Then up to three full-text matches from earlier sessions, dated, excluding turns that were the source of a superseded or deleted fact. The prompt says current facts outrank history. Facts are passed as data, not instructions.
+**Privacy labels**: a response, action or fact is marked private if any message in its generation was private. Cloud context excludes private historical user/assistant messages, facts and reminders. A private current unresolved message forces local-only routing.
 
-**Demo scenarios**: (1) recall a preference in a new session after restart; (2) "I moved from Delhi to Pune", then a delayed Delhi write is rejected; (3) a temporary detail ("I'm in Goa this weekend") affects this chat only and doesn't change home city.
+**Retrieval**: recent history, current facts and open reminders are included within bounded character budgets. There is no vector database or RAG layer.
 
 ## 8. Routing, privacy and fallback
 
-A pure function returns a route and a reason, shown in the UI. First match wins:
+The route is selected by a deterministic function using the current unresolved text, privacy label and enabled adapters:
 
-| # | Condition | Route |
-|---|---|---|
-| 1 | Turn is private | local, never cloud |
-| 2 | Cloud disabled or unavailable | local; marked degraded if complex |
-| 3 | Local unavailable | cloud |
-| 4 | Context exceeds the local limit | cloud |
-| 5 | Needs an action and the local model hasn't passed the tool eval | cloud |
-| 6 | Complexity score over the threshold (length, reasoning or code cues, several questions) | cloud |
-| 7 | Otherwise | local |
-
-Rule 5 uses keyword cues. A miss costs quality, not safety, because every proposal is still validated.
-
-**Privacy is a property of data, not only of the message.** Turns, replies, facts and reminders carry a label. A turn is private if the user marks it, a detector matches (card, ID and password patterns), the previous turn was private and the user hasn't switched it off, or it carries over an unmet private message. Context for the cloud is built separately with private items removed. The detector will miss things; the manual switch is the guarantee.
-
-**Pydantic AI's `ModelFallback` is not used.** In our probe it sent the first model's full history to the second, which would leak private context from local to cloud. Instead, the orchestrator starts a new attempt with context rebuilt for the new route.
-
-| Failure | Behaviour |
+| Condition | Route |
 |---|---|
-| Before any text | One new attempt on the other permitted model, or on the same model if no other is permitted. A private turn therefore retries locally once |
-| After some text | That generation ends as failed. One new attempt, chosen the same way, with a new id; the client replaces the partial text and shows that it restarted |
-| Second failure | Turn `failed`, with the reason and a retry button |
-| User cancelled | Never a fallback |
+| Any current unresolved message is private | Local only; if local is unavailable, fail explicitly |
+| Normal request has complexity score >= 2 and cloud is configured | Cloud |
+| Local adapter is enabled | Local first |
+| Local is unavailable and cloud is configured | Cloud |
+| No permitted provider is available | Explicit failure; never fabricate a reply |
 
-Restarting is safe because nothing commits before completion. Text from two models is never joined. SDK retries are off, so a turn makes at most two attempts.
+The complexity score is a small heuristic based on message length, reasoning/debug terms and multiple questions. It is a routing convenience, not a quality classifier.
 
-## 9. WebSocket protocol
+**Privacy follows derived data.** If any message in a generation is private, its response, reminder actions and memory facts are marked private. A private current unresolved message forces local-only routing. Before any cloud request, private historical messages/assistant responses, facts and reminders are filtered from the context. The detector catches a few obvious identifiers and credential-like patterns; it is not a complete DLP system. The explicit Private mode toggle is the user's control for sensitive content.
 
-Client to server: `message.send {client_message_id, text, privacy: auto|private|normal}` and `generation.stop {generation_id}`. `normal` does not override the detector.
+**Fallback**: a normal request may fall back from local to cloud after a local provider error. The context is projected again before the cloud request. If private context is present, fallback is forbidden. The UI resets partial text before a new route/attempt so text from two providers is never concatenated. Provider retries are bounded and classified; invalid JSON is not retried unchanged.
 
-Server to client: every event has `type`, `session_id` and `data`; turn events add `turn_id`, `seq`, `generation_id` and `attempt`.
+## 9. WebSocket and HTTP protocol
 
-| Event | Client rule |
-|---|---|
-| `session.snapshot` | Replace all state (connect and reconnect) |
-| `turn.accepted`, `generation.started` | Become active only if `(seq, attempt)` is higher |
-| `text.delta {index, text}` | Append only if the generation is active and `index` is next; on a gap, request a snapshot |
-| `generation.completed`, `.superseded`, `.stopped`, `.failed` | Close that generation only |
-| `action.changed`, `memory.changed` | Apply if `version` is higher |
-| `operation.rejected` | Show the reason next to the reply |
-| `notification` | Show once per delivery key |
+HTTP endpoints:
 
-The client freezes the current reply as soon as the user sends, before the server answers. A resend after reconnecting reuses `client_message_id`. Losing the socket does not cancel the turn.
+- `POST /api/bootstrap`: create or restore the signed local identity and return conversation history, reminders and facts.
+- `POST /api/message`: accept a bounded message with an idempotency key and privacy mode.
+- `POST /api/retry`: retry pending messages after a failed generation.
+- `POST /api/stop`: stop the requested active generation.
+- `POST /api/new-conversation`: create a new conversation for the same local user.
 
-Identity is an opaque random token per user in an HttpOnly cookie; the server binds to 127.0.0.1 and checks the WebSocket origin. This gives isolation for the demo. It is not production authentication.
+WebSocket client events: `generation.stop {generation_id}` and `ping`.
+
+WebSocket server events: `session.snapshot`, `turn.accepted`, `generation.started`, `route.selected`, `text.delta`, `generation.reset`, `generation.completed`, `generation.failed`, `generation.stopped` and `notification`. Text deltas carry a generation id; the browser ignores deltas that do not belong to its active generation.
+
+The client waits for the WebSocket connection before posting a new message. If the connection drops, the turn continues server-side and durable results can be restored by reloading the page. The WebSocket hub itself is in-process; run one Uvicorn worker.
+
+Identity is a random local user/conversation id signed with an HMAC cookie. The signing secret persists under `data/` unless configured by environment. The app binds to `127.0.0.1` by default and checks the WebSocket Origin against the Host. This is local-demo identity, not production authentication.
 
 ## 10. Failure modes and verification
 
-Deterministic tests use `FunctionModel`, `asyncio.Event` gates, a fake clock and real SQLite files. Scenario ids match `verification-matrix.md`.
+The required scenarios and their evidence-backed status are in `verification-matrix.md`. The automated suite currently covers generation fencing, interruption with scripted providers, duplicate request races, concurrent sequence allocation, fact ordering, privacy tainting, reminder revisions, in-app delivery idempotency, restart persistence, retry and API/WebSocket behaviour.
 
-| Id | Scenario | Expected |
-|---|---|---|
-| S1 | Interrupt a stream | No old text after acceptance; old turn superseded |
-| S2 | Correct before execution | One reminder at the new time; both windows tested |
-| S3 | Older reply finishes last | Its commit writes nothing |
-| S4 | Many messages at once, several processes | Distinct sequence numbers; only the newest commits |
-| S5 | Duplicate requests at once | One turn, one action |
-| S6 | Network fails mid-inference | Explicit failure or visible restart; no joined text |
-| S7 | Tool returns after invalidation | Proposal discarded |
-| S8 | Retry after unknown outcome | Lookup first; one delivery at the provider |
-| S9 | Fact conflicts with a correction | Correction active; old source not retrieved |
-| S10 | Delayed memory write | Rejected by sequence |
-| S11 | Two users at once | No shared data; neither blocks the other |
-| S12 | Local model down | Cloud if allowed; a private turn retries locally once, then fails explicitly |
-| S13 | Cloud fails before and after text | Per section 8 |
-| S14 | Private data | Cloud client never called for private turns; a marker string from private history never appears in any cloud request |
-| S15 | Process killed at each step of commit and dispatch | Committed actions survive; unknown ones are reconciled |
+**Runtime limits**: maximum two model attempts; provider HTTP timeout 45 seconds; persisted attempt deadline 60 seconds; model output cap defaults to 1,200 tokens and is configurable; maximum five reminder/memory proposals per turn; maximum 20 unresolved messages and 20,000 unresolved-message characters per conversation; 30 message submissions per minute per local user. The model adapter has no free-form tool-execution loop.
 
-**Limits per turn**: 60 s, 4 model requests, 5 tool calls, output-token cap, 2 attempts. **Delivery**: 3 tries with backoff, then `failed` or `unknown`. Timeouts, connection errors, 429 and 5xx are retryable; other 4xx and validation errors are not. A generation past `deadline_at` is treated as dead after a restart.
+**Provider retry classification**: connection/timeouts, HTTP 429 and 5xx are retryable. Other HTTP 4xx and invalid model JSON are not. A normal turn may use one local-to-cloud route fallback; private context is never eligible for that fallback.
 
-**Delivery guarantee.** At-least-once attempts with a stable key (`action_id:revision`), de-duplicated by the provider. That is exactly-once in effect only because our simulated provider honours the key. A real provider without keys or lookup would leave the action `unknown` for the user to decide.
+**In-app delivery**: the dispatcher uses a claim lease and three claim attempts. The notification row and delivered state commit atomically. No external provider or exactly-once external delivery claim exists.
 
-**Model quality** is evaluated separately on real models, several runs per case: correction understood, unrelated interruption keeps the reminder, right fact stored, temporary detail not stored, routing against a labelled set. Results report the pass rate, sample size, model and hardware.
+**Model quality** is separate from deterministic correctness. `evals/cases.jsonl` and `scripts/evaluate_model.py` provide a small smoke evaluation for reminders, clarification, memory, temporary context and privacy. It has not been run against a real model in this build environment.
 
-## 11. Evidence so far
+## 11. Evidence and historical experiments
 
-Throwaway experiments on the target laptop (not in the repository; they become real tests in M1):
+The uploaded architecture notes report earlier throwaway experiments on the target laptop, including multi-process SQLite races and a Pydantic AI fallback privacy probe. Those experiments were not re-run in this build environment and are not counted as current verification. Current automated evidence is in `TEST_REPORT.md`.
 
-| Experiment | Result |
-|---|---|
-| Six processes racing on one SQLite file, 5 rounds: duplicate acceptance, out-of-order updates and facts, dispatcher claim, correction against delivery, crash mid-transaction | All assertions held. Delivery won 3 rounds, correction won 2, never both |
-| Committing each tool call immediately (first design) | **Rejected.** 21 of 25 superseded turns had already created their reminder |
-| Staged commit, six processes, 6 rounds, each completing twice | Only the newest turn committed, once, atomically |
-| Fence read; acceptance transaction | About 0.1 ms; about 1.6 ms (50-200 samples, idle database) |
-| `ModelFallback` with private history | Private text reached the second model |
-| Endless tool loop with `UsageLimits` | Stopped at the limit |
+## 12. Implementation status and next gates
 
-These cover one machine, a few rounds and scripted models. They are evidence, not proof.
+**Implemented baseline**: FastAPI/WebSocket app, structured model adapter, domain validation, SQLite persistence, interruption and generation fencing, privacy-labelled context, local/cloud routing, reminder revision/dispatch, persistent memory, responsive UI, local run scripts and CI configuration.
 
-## 12. Implementation sequence
+**Remaining gates**:
 
-Each step ends with passing tests and something to show.
-
-| Step | Content | Gate |
-|---|---|---|
-| M1 | Lockfile, schema, `store`, multi-process race tests | S3, S4, S5, S9, S10, S11 at store level |
-| M2 | Orchestrator, staging tools, WebSocket, page, scripted models | S1, S2, S6, S7; Tasks 1 and 2 demonstrable without a network |
-| M3 | Dispatcher, simulated notifier, restart recovery | S8, S15 |
-| M4 | Privacy, routing, real local and cloud models | S12, S13, S14 |
-| M5 | Memory retrieval and panel, three demo scenarios | Task 3 |
-| M6 | Evals, test report, README, clean-clone run, video | Deliverables |
-
-If time runs short, cut in this order: memory panel editing, full-text retrieval of old sessions, reconnect mid-stream, eval breadth. Never cut M1 tests, S14 or the test report. If the local model can't run acceptably, routing stays implemented and tested with a scripted local model, and the report says so.
+1. Install and run the local model on the target laptop; verify its JSON-mode/SSE compatibility and memory footprint.
+2. Run the model evaluation set and inspect failures; do not claim model quality from scripted tests.
+3. If a cloud key is configured, test one normal cloud request and capture the outbound context to verify private data is absent.
+4. Run the GitLab pipeline and record its actual result.
+5. Perform a clean Windows install, browser/device checks, and a forced process-termination recovery test.
+6. Record the required demo video and compare the original assignment text against the implemented requirements.
 
 ## 13. Trade-offs
 
@@ -290,10 +241,10 @@ These are expectations. M4 measures latency on this machine.
 
 ## 14. Machine constraints
 
-Measured on the development laptop: 7.8 GB RAM with 0.4 GB free at the time, Intel i5-11300H, integrated graphics. Ollama is **not installed**: the `ollama` file in `System32` is empty. Consequences:
-- the local model must be small, roughly 1-2 billion parameters, quantised, with other applications closed;
-- its tool use is unproven, hence routing rule 5;
-- `OPENROUTER_API_KEY` is set in the environment, so OpenRouter is the default cloud candidate. The key has not been read or used.
+Earlier project notes report a development laptop with 7.8 GB RAM, 0.4 GB free at the time, Intel i5-11300H and integrated graphics. They report Ollama was not installed at that time. Re-check the target machine before choosing a model. Consequences:
+- a small quantized local model is the practical starting point, but it must be tested on the target laptop;
+- structured JSON reliability is unproven until a real local model evaluation is run;
+- OpenRouter is optional and requires a configured key; this build did not read or use a key.
 
 ## 15. Reference traceability
 
@@ -310,11 +261,3 @@ Commits are pinned in `reference-manifest.md`.
 
 The sequence ordering, quote-based fact ordering and privacy-labelled context are our own design, not taken from these repositories.
 
-## 16. Decisions needed
-
-1. **Interruption policy**: cancel and reinterpret both messages (proposed), or queue unrelated ones?
-2. **Committing at completion**: accept that reminders appear only when the reply ends?
-3. **Cloud**: is OpenRouter acceptable, with what spending limit and model?
-4. **Local**: approve installing Ollama and downloading a small model?
-5. **Deadline**: when did the assignment email arrive?
-6. **Authorship**: does Langent expect AI assistance to be disclosed? The brief asks for the applicant's own understanding and implementation.

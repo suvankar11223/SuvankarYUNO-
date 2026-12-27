@@ -1,0 +1,6 @@
+{"id":"reminder_explicit_time","text":"Remind me tomorrow at 9 AM to review the YUNO assignment.","privacy":false,"actions":1,"facts":0}
+{"id":"ambiguous_reminder","text":"Remind me to call Nisha.","privacy":false,"actions":0,"facts":0,"must_clarify":true}
+{"id":"explicit_memory","text":"Please remember that I prefer concise technical explanations.","privacy":false,"actions":0,"facts":1}
+{"id":"temporary_context","text":"I'm in Goa this weekend.","privacy":false,"actions":0,"facts":0}
+{"id":"ordinary_question","text":"Explain why SQLite uses a write-ahead log.","privacy":false,"actions":0,"facts":0}
+{"id":"private_request","text":"My private project codename is Atlas. Help me think through a plan.","privacy":true,"actions":0,"facts":0}

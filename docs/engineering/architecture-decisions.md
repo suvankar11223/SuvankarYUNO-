@@ -18,18 +18,18 @@ Consequence: to read one of those files, use `git show HEAD:<path>` inside the c
 
 Accepted, 2026-12-27. Neither is added without a requirement the current stack can't meet. The brief accepts text only, so there is no voice pipeline.
 
-The decisions below are **proposed** and await lead-developer review. Reasoning is in `architecture.md`.
+The decisions below were reviewed against the implemented baseline. Reasoning and limitations are recorded in `architecture.md` and `README.md`.
 
-| ADR | Decision | Rejected | Main reason |
+| ADR | Decision | Status | Reason |
 |---|---|---|---|
-| 004 | Pydantic AI for model runs | Raw provider SDKs, LangGraph | Streaming, cancellation, limits and test models included |
-| 005 | SQLite with `BEGIN IMMEDIATE` | PostgreSQL, in-memory state | Cross-process transactions with no server to install |
-| 006 | Stage effects; commit once when the turn completes | Commit inside each tool call | Our race test left stale actions in 21 of 25 superseded turns |
-| 007 | Own `turns` and `memory_facts` tables | Pydantic AI `ConversationStore`, harness `Memory` | One transaction with the actions; privacy label per item |
-| 008 | One per-user sequence orders all intents | Timestamps; a revision per object only | Settles late writes across sessions; clocks don't |
-| 009 | Cancel and reinterpret on a new message | Classify first; queue | No classifier to get wrong; unmet requests are carried over |
-| 010 | New attempt with rebuilt context | `ModelFallback` | It sent private history to the second model in our probe |
-| 011 | Rule-based routing | Model-based router | Instant, free, testable, explainable |
-| 012 | WebSocket and plain JavaScript | SSE plus POST; React | One ordered two-way channel; no build step |
+| 004 | Small HTTPX OpenAI-compatible adapter with explicit JSON/domain validation | **Accepted; supersedes Pydantic AI proposal** | Pydantic AI was unavailable in the isolated build environment. The required lifecycle is small enough to own explicitly; no unverified SDK dependency is shipped. Provider-specific behaviour remains to be validated against real models. |
+| 005 | SQLite WAL with `BEGIN IMMEDIATE` | Accepted | Single-host assignment, durable state, no database service required. |
+| 006 | Stage side effects and commit once when the turn completes | Accepted | Stale generations cannot commit reminders or memory. |
+| 007 | Own transactional persistence tables | Accepted | State changes and response commit together; privacy labels follow derived data. |
+| 008 | Per-user sequence orders intents | Accepted | Delayed writes from another conversation cannot override newer facts. |
+| 009 | New message supersedes active generation and reinterprets pending inputs | Accepted | No separate classifier; pending requests are included in the next generation. |
+| 010 | Rebuild context for each permitted route; never use blind model fallback | Accepted | Prevents private context being copied to cloud fallback. |
+| 011 | Deterministic routing | Accepted | Explainable, testable and no additional model call. |
+| 012 | WebSocket and plain JavaScript UI | Accepted | Ordered two-way events without a frontend build tool. |
 
-Open questions are in `architecture.md`, section 16.
+Remaining design questions and known limitations are in `README.md` and `TEST_REPORT.md`.

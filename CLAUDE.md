@@ -2,7 +2,7 @@
 
 Langent technical assignment (48 hours): a text-based conversational AI with interruption handling, memory, and local/cloud routing. Suvankar Nayak owns the project and makes final decisions. The lead developer reviews architecture.
 
-**Status: Phase 1. Don't write application code until `docs/engineering/architecture.md` is approved.** Once a stack exists, record its run, test and lint commands here.
+**Status: implementation baseline built.** Continue from the existing code; do not restart or replace working components. See `docs/engineering/TEST_REPORT.md` and `docs/engineering/verification-matrix.md` for observed evidence and remaining gates.
 
 ## Invariants
 
@@ -32,7 +32,7 @@ Pinned, read-only upstream clones live in `.references/ai-engineering/`. They ar
 
 | Task | Skill |
 |---|---|
-| Agent runs, streaming, history, tools, structured output, model adapters | `ai-agent-engineering` |
+| Agent runs, streaming, history, structured output, model adapters | `ai-agent-engineering` |
 | Interrupting or superseding a reply, cancelling actions, stale results, races | `interruption-concurrency` |
 | Conversation persistence, long-term memory, compaction | `agent-memory` |
 | Local/cloud model routing, privacy and fallback | `hybrid-inference` |

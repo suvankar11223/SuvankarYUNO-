@@ -1,50 +1,46 @@
 # Verification matrix
 
-Only record results that were observed. Status: verified, pending or failed.
+Status vocabulary: **verified** means the named automated check passed for the stated scope; **partial** means a deterministic subset passed but the complete scenario is not proven; **pending** means no adequate test has run; **failed** means a known failing check.
 
-## Upstream behaviour
+## Automated test evidence
 
-`python docs/engineering/probes/pydantic_ai_behaviour.py`, run 2026-12-27 on Windows 11, Python 3.14.11, `pydantic-ai-slim` 2.84.0. Rerun after every upgrade.
+Run: `python -m pytest -q` — **51 passed** in the isolated build environment.
 
-| Behaviour | Check | Status |
-|---|---|---|
-| Cancelling mid-stream raises `RunCancelled` and keeps the partial reply as `interrupted` | `cancel_keeps_partial_text` | verified |
-| A sync tool's side effect still lands after cancellation | `sync_tool_effect_survives_cancel` | verified |
-| An already cancelled token stops a run from starting | `cancelled_token_prevents_start` | verified |
-| Fallback works before the first output and raises after it | `fallback_only_before_output` | verified |
-| A stale conversation save raises `ConversationConflict` | `stale_save_conflicts` | verified |
+| Id | Scenario | Test / evidence | Status | Remaining gap |
+|---|---|---|---|---|
+| S1 | User interrupts a streamed response | `test_new_message_cancels_old_generation_and_fences_commit` | **verified** | Fake provider, not a real model/network stream |
+| S2 | User corrects an instruction before execution | `test_reminder_revision_updates_same_action` | **partial** | Tests revision after schedule; no staged-action correction race test yet |
+| S3 | Earlier response arrives after a newer one | `test_new_message_fences_old_generation` and orchestrator interruption test | **verified** | One-host SQLite test scope |
+| S4 | Multiple requests arrive concurrently | `test_concurrent_accepts_get_unique_user_sequences` | **partial** | Threads tested; not a multi-process stress matrix |
+| S5 | Duplicate requests arrive concurrently | `test_duplicate_request_race_creates_one_message` | **partial** | Message idempotency proven; concurrent duplicate action commit not independently stress-tested |
+| S6 | Network fails during inference | No real provider outage test | **pending** | Injected transport failures and timeout behaviour required |
+| S7 | Tool returns after its request is invalidated | Stale generation commit rejected in `test_new_message_fences_old_generation` | **verified** | Tool adapter currently stages a structured proposal; no external side-effect tool |
+| S8 | Retry after uncertain delivery outcome | `test_due_reminder_claim_and_delivery_are_idempotent` | **partial** | In-app DB delivery only; external provider ambiguity is outside current scope |
+| S9 | Old fact conflicts with a correction | `test_fact_update_and_late_old_fact_do_not_win` | **verified** | Synthetic facts |
+| S10 | Delayed memory write | `test_late_fact_from_other_conversation_cannot_override_newer_fact` | **verified** | Single-process test, database transaction semantics |
+| S11 | Different users run at once | `test_user_data_isolation`, `test_memory_is_scoped_to_user` | **verified** | No production account/auth layer |
+| S12 | Local model unavailable | Routing policy tests | **partial** | No real Ollama unavailable/recovery test on target laptop |
+| S13 | Cloud model fails | No live cloud-provider failure test | **pending** | Requires configured provider and injected transport faults |
+| S14 | Private data never sent to cloud | `tests/test_context.py`, private-derived output label tests | **partial** | Cloud projection tested; no real provider request capture on target machine |
+| S15 | Restart with committed actions | `test_restart_keeps_committed_history`, `test_expired_generation_is_recovered_once`, in-app delivery test | **verified** | Real process kill/restart at each dispatch boundary remains untested |
 
-These use in-process test models. No real provider, network or database behaviour is covered.
+## Additional checks
 
-## Design experiments
+| Check | Result |
+|---|---|
+| Python compilation | Passed: `python -m compileall -q yuno` |
+| Frontend syntax | Passed: `node --check web/app.js` |
+| FastAPI bootstrap, headers, static page | Passed: `tests/test_api.py` |
+| WebSocket handshake and event lifecycle | Passed: `tests/test_api.py` |
+| SQLite migrations | Versions 1–3 applied in test fixtures |
+| Ruff / Pyright | Not run; unavailable in the isolated build environment |
+| Real local model / cloud model | Not run |
+| GitLab CI | Authored; not run on GitLab |
 
-Throwaway scripts run on 2026-12-27, outside the repository. They tested the proposed SQL and scripted models, not application code. Results are in `architecture.md`, section 11. They must be rebuilt as real tests in M1 and M2.
+## Upstream research probes
 
-## Required scenarios
+The original Pydantic AI behaviour probes in `docs/engineering/probes/` describe the SDK version and date from the earlier research phase. They are not runtime dependencies of the current implementation and do not prove the current HTTPX adapter works with live providers.
 
-Definitions and expected results: `architecture.md`, section 10. Invariants: `.claude/skills/interruption-concurrency/correctness-invariants.md`. No application code exists, so all are pending.
+## Release gate
 
-| Id | Scenario | Task | Invariant | Step | Test | Result |
-|---|---|---|---|---|---|---|
-| S1 | User interrupts a streamed response | 1, 5 | B, C | M2 | | pending |
-| S2 | User corrects an instruction before execution | 2, 5 | B, F | M2 | | pending |
-| S3 | Earlier response arrives after a newer one | 1, 2 | B, C | M1, M2 | | pending |
-| S4 | Multiple requests arrive at once | 2, 5 | B, D | M1 | | pending |
-| S5 | Duplicate requests arrive at once | 2, 5 | D, E | M1 | | pending |
-| S6 | Network fails during inference | 5 | H | M2 | | pending |
-| S7 | Tool returns after its request is invalidated | 2 | A, C | M2 | | pending |
-| S8 | Retry after an uncertain outcome | 2, 5 | E, F | M3 | | pending |
-| S9 | Old fact conflicts with a correction | 3, 5 | G | M1, M5 | | pending |
-| S10 | Delayed memory write | 3 | G | M1 | | pending |
-| S11 | Different users run at once | 1 | B | M1 | | pending |
-| S12 | Local model unavailable | 4 | H | M4 | | pending |
-| S13 | Cloud model fails | 4 | H | M4 | | pending |
-| S14 | Private data never sent to the cloud | 4 | Privacy | M4 | | pending |
-| S15 | Restart with committed actions | 2 | E, F | M3 | | pending |
-
-## Failures and fixes
-
-| Date | Observed | Fix |
-|---|---|---|
-| 2026-12-27 | Committing in tool calls left stale actions in 21 of 25 superseded turns | Staged commit (ADR-006); the retest passed |
-| 2026-12-27 | `ModelFallback` sent private history to the second model | Not used; context is rebuilt per route (ADR-010) |
+Do not claim production readiness until the pending/partial cases are completed against the target laptop and actual configured model providers. In particular, verify private-mode routing, local-model tool/JSON reliability, interruption under real streaming, cloud fallback privacy, and restart recovery with a forced process termination.
