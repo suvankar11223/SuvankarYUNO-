@@ -31,12 +31,6 @@ class Context:
         everything = (self.messages, self.history, self.facts, self.reminders, self.earlier)
         return self.private or any(item["private"] for part in everything for item in part)
 
-    @property
-    def size(self) -> int:
-        return sum(len(str(i["content"])) for i in self.history) + sum(
-            len(str(i["text"])) for i in self.messages
-        )
-
 
 def build_context(db: Database, user_id: str, conversation_id: str, generation_id: str) -> Context:
     with db.read() as conn:
@@ -140,11 +134,3 @@ def cloud_safe_context(context: Context) -> Context:
         reminders=public(context.reminders),
         earlier=public(context.earlier),
     )
-
-
-def fit_history(context: Context, chars: int) -> Context:
-    """Drop the oldest exchanges until the history fits a smaller model's window."""
-    history = list(context.history)
-    while history and sum(len(str(item["content"])) for item in history) > chars:
-        del history[:2]
-    return replace(context, history=history)

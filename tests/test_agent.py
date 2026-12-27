@@ -1,6 +1,7 @@
 """What code does with a model's proposal: the user's words decide, whatever the model says."""
 
 import json
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -9,6 +10,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from tests.fakes import data_of, reminder, reply
+from yuno import agent
 from yuno.agent import JSONStringFieldStream, build_prompt, output_schema, parse_outcome
 from yuno.context import Context
 from yuno.domain import (
@@ -209,3 +211,47 @@ def test_stream_decoder_matches_json(text, size, ascii_only):
     raw = json.dumps({"facts": [], "response": text}, ensure_ascii=ascii_only)
     decoder = JSONStringFieldStream()
     assert "".join(decoder.feed(raw[i : i + size]) for i in range(0, len(raw), size)) == text
+
+
+# --- Fitting the model's window ---
+
+
+def full_context(text="notes about the budget and the owners. ", messages=1):
+    line = text * 4
+    return Context(
+        messages=[{"id": f"m{n}", "seq": n, "text": "What is new?", "private": False}
+                  for n in range(messages)],
+        history=[{"role": role, "content": f"{n} {line}", "private": False}
+                 for n in range(20) for role in ("user", "assistant")],
+        facts=[{"attribute": "other", "topic": f"t{n}", "value": line[:80], "private": False}
+               for n in range(35)],
+        reminders=[{"id": f"a{n}", "status": "scheduled", "revision": 1, "title": line[:120],
+                    "due_at": 4_071_299_400_000, "private": False} for n in range(20)],
+        private=False,
+        earlier=[{"content": line[:100], "private": False}] * 12,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "text", ["notes about the budget and the owners. ", "\u0915\u0943\u092a\u092f\u093e ", "4821 "]
+)
+def test_the_whole_prompt_is_made_to_fit(text):
+    """Memory and reminders count too, not only history, and so do scripts with short tokens."""
+    context, now = full_context(text), datetime(2027, 1, 4, 10)
+    assert agent.prompt_tokens(agent.build_prompt(context, now)) > 3296
+    fitted = agent.fit_context(context, now, 3296)
+    assert agent.prompt_tokens(agent.build_prompt(fitted, now)) <= 3296
+    assert fitted.messages == context.messages
+    assert fitted.history == context.history[len(context.history) - len(fitted.history) :]  # newest kept
+    assert agent.fit_context(fitted, now, 3296) is fitted
+
+
+def test_messages_that_cannot_fit_are_refused_not_cut():
+    assert agent.fit_context(full_context(messages=2000), datetime(2027, 1, 4, 10), 3296) is None
+
+
+def test_prompt_has_no_example_value_a_model_could_repeat_as_a_memory():
+    """Seen with a real model: asked "Where do I live?", it answered with the city in the example."""
+    system, user = (m["content"] for m in build_prompt(context("Where do I live?")))
+    assert not re.search(r"Pune|Nisha", system)
+    assert json.loads(user)["facts_you_know"] == []

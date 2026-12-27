@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import httpx  # noqa: E402
+import httpx
 
 from yuno import agent, dispatcher, orchestrator
 from yuno.context import Context
@@ -84,13 +84,8 @@ def context_of(case: dict[str, Any]) -> Context:
 async def ask(provider: OllamaProvider, case: dict[str, Any]) -> dict[str, Any]:
     """One turn as the orchestrator runs it: a rejected reply gets one more try, with the reason."""
     context, feedback = context_of(case), None
-    record: dict[str, Any] = {
-        "id": case["id"],
-        "raw": [],
-        "error": None,
-        "input_tokens": 0,
-        "output_tokens": 0,
-    }
+    record: dict[str, Any] = {"id": case["id"], "raw": [], "error": None}
+    record |= {"input_tokens": 0, "output_tokens": 0}
     started, first = time.monotonic(), None
     for _ in range(2):
         usage, pieces, visible = Usage(), [], agent.JSONStringFieldStream()
@@ -159,9 +154,8 @@ def without_checks(case: dict[str, Any], raw: str) -> dict[str, Any]:
             action = {"op": item["op"], "title": item["title"], "when": when}
             if item["op"] != "create":
                 action["target"] = titles.get(item["reminder"])
-                if when == local_time(epoch(next(
-                    (r["when"] for r in case.get("reminders", []) if r["title"] == action["target"]), "2000-01-01"
-                ))):  # fmt: skip
+                times = {r["title"]: r["when"] for r in case.get("reminders", [])}
+                if when == times.get(action["target"]):
                     action["when"] = None  # the unchanged time, repeated
             if item["op"] in ("cancel", "complete"):
                 action = {"op": item["op"], "target": action["target"]}
@@ -461,9 +455,8 @@ async def main() -> int:
         }
         folder = ROOT / "evals" / "results"
         folder.mkdir(exist_ok=True)
-        target = (
-            folder / f"{re.sub(r'[^\w.-]', '-', args.model)}{'-' + args.split if args.split else ''}.json"
-        )
+        name = re.sub(r"[^\w.-]", "-", args.model) + (f"-{args.split}" if args.split else "")
+        target = folder / f"{name}.json"
         target.write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"Saved {target.relative_to(ROOT)}", file=sys.stderr)
     print(json.dumps({k: v for k, v in report.items() if k != "records"}, indent=2, ensure_ascii=False))

@@ -372,10 +372,12 @@ async def bootstrap(request: Request, response: Response, body: Bootstrap | None
 
 async def _state(user_id: str, conversation_id: str) -> dict[str, object]:
     def read() -> dict[str, object]:
+        # Active first. In the other order, a reply committed in between is in neither.
+        active = store.active_generation(user_id, conversation_id)
         return {
             "conversation_id": conversation_id,
             "transcript": store.transcript(user_id, conversation_id),
-            "active": store.active_generation(user_id, conversation_id),
+            "active": active,
             "conversations": store.conversations(user_id),
             "reminders": store.reminder_feed(user_id),
             "facts": store.memory_feed(user_id),

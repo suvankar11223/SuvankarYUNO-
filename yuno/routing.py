@@ -17,8 +17,7 @@ def choose_route(
     cloud_available: bool,
     complexity: int,
     cloud_enabled: bool = True,
-    context_chars: int = 0,
-    local_context_chars: int = 1_000_000,
+    fits_locally: bool = True,
     local_latency_ms: int | None = None,
     slow_local_ms: int = 60_000,
 ) -> Route:
@@ -33,7 +32,7 @@ def choose_route(
         return Route("cloud", "The local model is unavailable.", True)
     if cloud_available and complexity >= 2:
         return Route("cloud", "Complex request.")
-    if cloud_available and context_chars > local_context_chars:
+    if cloud_available and not fits_locally:
         return Route("cloud", "This conversation is too long for the local model.")
     if cloud_available and local_latency_ms is not None and local_latency_ms > slow_local_ms:
         return Route("cloud", "The local model has been responding slowly.")

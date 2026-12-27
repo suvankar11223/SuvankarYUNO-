@@ -8,6 +8,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from tests.fakes import ScriptedProvider, reminder, reply
 from yuno import api, dispatcher, security
+from yuno.domain import MessageStatus, Outcome, Resolution
 
 BASE = "http://testserver"
 
@@ -257,6 +258,29 @@ def test_conversations_can_be_left_and_reopened(client):
     back = client.post(f"/api/conversations/{first['conversation_id']}/open").json()
     assert back["transcript"][0]["text"] == "First topic"
     assert len(back["conversations"]) == 2
+
+
+def test_state_never_shows_a_finished_turn_as_unanswered(client, monkeypatch):
+    """Found with a real model: the reply was committed between the two reads."""
+    state, cookie = start(client)
+    user, _ = security.verify_identity(cookie)
+    sent = api.store.accept_message(user, state["conversation_id"], "torn-read-0001", "Hello")
+    finish = [Outcome("Hi", [Resolution(sent.message_id, MessageStatus.ANSWERED)])]
+
+    def then_commit(read):
+        def wrapped(*args):
+            result = read(*args)
+            if finish:
+                api.store.commit(sent.generation, finish.pop())
+            return result
+
+        return wrapped
+
+    for name in ("transcript", "active_generation"):
+        monkeypatch.setattr(api.store, name, then_commit(getattr(api.store, name)))
+    seen = client.get("/api/state").json()
+    assert not finish
+    assert seen["active"] or seen["transcript"][0]["reply"] == "Hi"
 
 
 # --- Dispatcher ---

@@ -17,7 +17,7 @@ from typing import Any
 
 from yuno import agent
 from yuno.config import Settings, load
-from yuno.context import Context, build_context, cloud_safe_context, fit_history
+from yuno.context import Context, build_context, cloud_safe_context
 from yuno.domain import (
     GenerationRef,
     InvalidOutcome,
@@ -36,8 +36,7 @@ log = logging.getLogger("yuno.engine")
 HEARTBEAT_S = 5.0
 SEND_TIMEOUT_S = 2.0
 BACKOFF_S = 0.5
-CHARS_PER_TOKEN = 3.5  # rough, on the safe side for English
-PROMPT_OVERHEAD_TOKENS = 1100  # instructions, examples, facts and reminders
+FEEDBACK_TOKENS = 100  # a second attempt adds why the first was refused
 
 
 class EventHub:
@@ -249,8 +248,11 @@ class Orchestrator:
         context = await asyncio.to_thread(
             build_context, self.store.db, ref.user_id, ref.conversation_id, ref.generation_id
         )
-        history_chars = self._local_history_chars(context)
-        live.route = route = await self._choose(ref, context, live, avoid, history_chars)
+        now = agent.local_now(context.timezone)
+        s = self.settings
+        room = s.local_context_tokens - s.max_output_tokens - FEEDBACK_TOKENS
+        fitted = agent.fit_context(context, now, room)
+        live.route = route = await self._choose(ref, context, live, avoid, fits_locally=fitted == context)
         await self._emit(
             ref, "route.selected",
             provider=route.provider, reason=route.reason, degraded=route.degraded,
@@ -258,11 +260,12 @@ class Orchestrator:
         if route.provider == "cloud":
             provider, sent = self.cloud, cloud_safe_context(context)
         else:
-            provider, sent = self.local, fit_history(context, history_chars)
+            if fitted is None:
+                raise ProviderError("That is too long for the local model. Send it in smaller parts")
+            provider, sent = self.local, fitted
         if provider is None:
             raise ProviderError("No model is set up to answer this. Start Ollama, or allow cloud")
 
-        now = agent.local_now(sent.timezone)
         usage, started = Usage(), time.monotonic()
         first_token: int | None = None
         pieces: list[str] = []
@@ -300,19 +303,13 @@ class Orchestrator:
         await asyncio.to_thread(self.store.commit, ref, plan.outcome, sent.shows_private)
         await self._emit(ref, "generation.completed", response=plan.outcome.response)
 
-    def _local_history_chars(self, context: Context) -> int:
-        s = self.settings
-        spare = s.local_context_tokens - s.max_output_tokens - PROMPT_OVERHEAD_TOKENS
-        messages = sum(len(str(item["text"])) for item in context.messages)
-        return max(0, int(spare * CHARS_PER_TOKEN) - messages)
-
     async def _choose(
         self,
         ref: GenerationRef,
         context: Context,
         live: Live,
         avoid: str | None,
-        history_chars: int,
+        fits_locally: bool,
     ) -> Route:
         user = await asyncio.to_thread(self.store.settings, ref.user_id)
         cloud_allowed = bool(user["cloud_enabled"]) and self.cloud is not None
@@ -334,8 +331,7 @@ class Orchestrator:
             cloud_available=cloud_allowed,
             complexity=complexity_score(" ".join(str(m["text"]) for m in context.messages)),
             cloud_enabled=bool(user["cloud_enabled"]),
-            context_chars=context.size,
-            local_context_chars=history_chars,
+            fits_locally=fits_locally,
             local_latency_ms=int(median(self.local_latency)) if self.local_latency else None,
         )
         live.can_switch = cloud_ok if route.provider == "local" else local_ok
