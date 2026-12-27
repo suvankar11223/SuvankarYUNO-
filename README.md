@@ -1,131 +1,146 @@
+<div align="center">
+
 # YUNO
 
-**A local-first conversational assistant built around interruption safety, deterministic action validation, durable reminders, persistent memory, and privacy-aware local/cloud routing.**
+**A chat assistant you can interrupt. Change your mind mid-reply, and only your latest request takes effect.**
 
-## What YUNO Is & The Problem It Solves
+It keeps reminders, remembers what you tell it, and runs on your own computer with a small local model.
 
-Small instruction models (such as `qwen2.5:1.5b` on CPU-only 8 GB laptops) frequently hallucinate actions, ignore corrections mid-stream, or execute unintended state mutations. YUNO solves this by treating **all model output as an untrusted proposal**: deterministic Python code validates user authorization, resolves dates/times, checks generation revision fencing, and commits replies and side effects atomically inside a single SQLite WAL transaction. Cancelling an `asyncio` task saves compute; database fencing is what guarantees stale work never commits.
+[![CI](https://github.com/suvankar11223/SuvankarYUNO-/actions/workflows/ci.yml/badge.svg)](https://github.com/suvankar11223/SuvankarYUNO-/actions/workflows/ci.yml)
 
-## Core Capabilities
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Results](#results) · [Limits](#limits) · [Documentation](#documentation)
 
-- **Interruption & Supersession**: Sending a new message mid-reply supersedes the active generation, preserves partial text separately in the UI, and fences any late-arriving model output from committing.
-- **Deterministic Safety Pipeline**: Model-proposed reminders and memory writes require explicit user cues (`requests()` in `yuno/domain.py`), verbatim quote evidence (`_evidence()`), and deterministic date/time parsing (`yuno/timeparse.py`).
-- **Durable Reminders**: Create, revise, cancel, complete, and retry reminders with revision history, `action_events` audit triggers, lease-based due-time claiming (`claim_due`, `complete_delivery`, `release_expired_claims`), and in-app notifications.
-- **Persistent Memory**: User-scoped facts (`name`, `home_city`, `workplace`, `diet`, `language`, `other`) ordered by per-user sequence (`user_seq`), supporting corrections, deletion markers (`deleted`), full JSON export (`GET /api/export`), and full account erasure (`POST /api/account/delete`).
-- **Privacy-Aware Local/Cloud Routing**: Private turns and private-derived facts/reminders stay on-device (`OllamaProvider` with `trust_env=False` and localhost-only URLs); `cloud_safe_context()` strips private items before any cloud call.
+</div>
 
-- **Workspace Interface**: Home, Conversations, Memory, Reminders, Activity and Settings in light (default) and dark, from 390 px phones up. Pinned conversations and sidebar width are kept in the browser, not on the server. Activity keeps a receipt for each change of a reminder or a saved fact; there is no undo, and none is promised. See [docs/product-experience](docs/product-experience/FINAL_PRODUCT_REVIEW.md).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/interruption-dark.png">
+  <img alt="A YUNO conversation. The message Remind me tomorrow at 5 pm to call Nisha is marked Interrupted. After Actually make it 6 pm, one reminder is set, for 6:00 PM." src="docs/images/interruption-light.png">
+</picture>
 
-## Architecture Overview
+*The second message arrived while YUNO was still answering the first. One reminder exists, for 6 pm. The screenshots use example data and a scripted stand-in for the model.*
 
-```
-Browser (web/app.js + web/reducer.js + web/views/)
-   │  HTTP (/api/*) + WebSocket (/ws)
-   ▼
-FastAPI + Guard + RateLimiters (yuno/api.py, yuno/security.py)
-   │
-   ▼
-Orchestrator (yuno/orchestrator.py) ──► Context & Privacy (yuno/context.py, yuno/privacy.py)
-   │                                ──► Deterministic Router (yuno/routing.py)
-   │                                ──► Proposal Parser & Timeparse (yuno/agent.py, yuno/timeparse.py)
-   │                                ──► Ollama / OpenRouter HTTPX Adapters (yuno/providers.py)
-   ▼
-Transactional Store (yuno/store.py) ──► SQLite WAL (yuno/db.py, yuno/migrations/0001–0005.sql)
-   ▲
-Reminder Dispatcher (yuno/dispatcher.py)
-```
+## The problem
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full breakdown of model vs. deterministic responsibilities, execution lifecycle, and security boundaries.
+Small models that fit on a laptop make mistakes. They invent actions, miss corrections and save things nobody said. An assistant that acts on their output directly will set the wrong reminder.
 
-## Installation & Running Locally (Windows)
+YUNO treats everything the model says as a **proposal**. Ordinary code checks it against your own words, works out the date, and saves it only if your request is still the latest one.
 
-1. Install Python 3.11+, Node.js 20+, and [Ollama](https://ollama.com).
-2. Pull the default local model and start Ollama:
+## What it does
+
+| Feature | What you get |
+|---|---|
+| **Interruption** | Send a new message at any time. The old reply stops, and nothing it proposed can be saved late. |
+| **Reminders** | Create, move, cancel and complete them in plain language. If the task or time is unclear, YUNO asks. |
+| **Memory** | Facts carry over between conversations. Each one shows the words it came from, and you can correct or forget it. |
+| **Privacy** | Private messages are only ever sent to the local model. If it is not running, YUNO says so and does not use the cloud. |
+| **Routing** | Local first. An optional cloud model handles complex requests, and each reply shows where it was answered. |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/memory-dark.png">
+  <img alt="The Memory page. Home city is Mumbai, with the sentence it came from and the older value, Pune, marked Replaced." src="docs/images/memory-light.png">
+</picture>
+
+## Quick start
+
+You need Windows, Python 3.11 or newer, and [Ollama](https://ollama.com) running.
 
 ```powershell
+git clone https://github.com/suvankar11223/SuvankarYUNO-.git
+cd SuvankarYUNO-
 ollama pull qwen2.5:1.5b
-ollama serve
+powershell -ExecutionPolicy Bypass -File .\run.ps1
 ```
 
-3. Configure and start YUNO:
+Open <http://127.0.0.1:8000>. The first start also installs the Python packages. No API key is needed.
 
-```powershell
-Copy-Item .env.example .env
-Set-ExecutionPolicy -Scope Process Bypass
-.\run.ps1
+**Example:** send the first message, then the second before the reply finishes.
+
+```text
+You    Remind me tomorrow at 5 pm to call Nisha
+You    Actually make it 6 pm
+
+YUNO   Reminder set: Call Nisha. Tomorrow, 6:00 PM
 ```
 
-`run.ps1` creates `.venv`, installs pinned dependencies from `requirements.txt`, and launches Uvicorn bound to `127.0.0.1:8000` with `--workers 1 --ws-max-size 16384`. Open `http://127.0.0.1:8000`.
+To add a cloud model or change a limit, see [Configuration](docs/CONFIGURATION.md).
 
-## Configuration (`.env` / Environment Variables)
+## How it works
 
-| Variable | Default | Purpose |
+### One message, from start to finish
+
+```mermaid
+sequenceDiagram
+    actor You
+    participant Y as Orchestrator
+    participant M as Model
+    participant C as Checks
+    participant D as SQLite
+
+    You->>Y: Remind me at 5 pm to call Nisha
+    Y->>D: Save message, start reply 1
+    Y->>M: Ask for a proposal
+    You->>Y: Actually make it 6 pm
+    Y->>D: Save message, replace reply 1 with reply 2
+    Note over Y,D: Reply 1 can no longer save anything
+    Y->>M: Ask again, with both messages
+    M-->>C: Proposal: remind, call Nisha
+    C->>C: Did the user ask for this? What time did they say?
+    C->>D: Is reply 2 still the latest? Save reply and reminder together
+    D-->>You: Reminder set for 6 pm
+```
+
+Stopping the old reply only saves computing time. The safety comes from the last step: the "still the latest?" check and the save happen in **one database transaction**, so a late result has no gap to slip through.
+
+### Architecture
+
+<div align="center">
+  <img alt="Architecture in four parts. The browser client sends requests to the FastAPI server. The server starts a turn in the conversation core, which picks a route, builds the prompt and calls a local or cloud model. Validated actions go to the durable state layer, where the action store writes to SQLite and the reminder dispatcher loads due reminders." src="docs/images/architecture.webp" width="720">
+</div>
+
+Drawn with [GitDiagram](https://gitdiagram.com/suvankar11223/suvankaryuno-), slightly simplified: in the code, `orchestrator.py` calls the model providers after the router has chosen one, and `agent.py` calls the time parser.
+
+| Layer | Job | Never does |
 |---|---|---|
-| `YUNO_DATA_DIR` | `./data` | SQLite database (`yuno.sqlite3`) and `cookie-secret` directory |
-| `YUNO_ENV` | `local` | Set `production` to enforce `https://`, `YUNO_ALLOWED_HOSTS`, and `YUNO_COOKIE_SECRET` |
-| `YUNO_ALLOWED_HOSTS` | `127.0.0.1,localhost,[::1]` | Comma-separated allowed `Host` headers |
-| `YUNO_COOKIE_SECRET` | Auto-generated in `data/` | HMAC-SHA256 signing key (min 32 chars) |
-| `YUNO_ENABLE_LOCAL` | `1` | Enable local Ollama adapter |
-| `YUNO_OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama endpoint (must be loopback/`host.docker.internal`) |
-| `YUNO_OLLAMA_MODEL` | `qwen2.5:1.5b` | Local model name (`-cloud` / `:cloud` models are rejected) |
-| `YUNO_LOCAL_CONTEXT_TOKENS` | `4096` | Context window budget for `fit_context()` and Ollama `num_ctx` |
-| `OPENROUTER_API_KEY` | unset | Optional OpenRouter API key |
-| `YUNO_CLOUD_BASE_URL` | `https://openrouter.ai/api/v1` | Cloud OpenAI-compatible endpoint (`https://` required in production) |
-| `YUNO_CLOUD_MODEL` | `openrouter/free` | Cloud model name |
-| `YUNO_ALLOW_PAID_CLOUD` | `0` | Must be `1` to allow non-`:free` cloud models |
-| `YUNO_CLOUD_DAILY_LIMIT` | `40` | Server-wide daily cloud attempt cap |
-| `YUNO_MAX_OUTPUT_TOKENS` | `700` | Per-attempt output token cap |
-| `YUNO_TURN_TIMEOUT` | `180` | Per-attempt timeout in seconds |
+| **Browser client** · [`web/`](web) | Shows the conversation and ignores out-of-date events | Decide what is true |
+| **Server entry** · [`api.py`](yuno/api.py), [`security.py`](yuno/security.py) | Identity, limits, HTTP and WebSocket | Run the conversation itself |
+| **Conversation core** · [`orchestrator.py`](yuno/orchestrator.py), [`agent.py`](yuno/agent.py), [`routing.py`](yuno/routing.py) | Picks a model, runs it and checks its proposal | Let the model act directly |
+| **Durable state** · [`store.py`](yuno/store.py), [`dispatcher.py`](yuno/dispatcher.py) | Saves in one transaction and delivers reminders | Call a model while saving |
 
-## Running Tests & Evaluations
+More detail: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-```powershell
-# Full Python suite (unit, integration, concurrency, properties, restart, failure injection, security)
-.\.venv\Scripts\python.exe -m pytest --ignore=tests/test_live_model.py --ignore=tests/test_e2e.py --ignore=tests/test_workspace.py --ignore=tests/test_visual.py --timeout=180 -q
+## Results
 
-# Browser E2E (desktop + mobile Chromium)
-.\.venv\Scripts\python.exe -m pytest tests/test_e2e.py tests/test_workspace.py -q
+77 fixed test cases, run with `qwen2.5:1.5b` on a laptop processor. Both columns use the same model; only YUNO's checks differ.
 
-# Contrast, target size and approved pictures (Windows; YUNO_UPDATE_VISUAL=1 saves new pictures)
-.\.venv\Scripts\python.exe -m pytest tests/test_visual.py -q
-
-# Load time, size, long conversations and leaks of the web client
-.\.venv\Scripts\python.exe scripts/measure_client.py
-
-# Frontend unit tests
-node --test web/tests/*.mjs
-
-# Static analysis
-.\.venv\Scripts\python.exe -m ruff check yuno tests scripts
-.\.venv\Scripts\python.exe -m pyright
-
-# Mutation testing (11 planted defects)
-.\.venv\Scripts\python.exe verification/mutants.py
-
-# Offline 25-case engine evaluation
-.\.venv\Scripts\python.exe scripts/evaluate.py
-
-# Frozen 77-case live Ollama evaluation (requires running Ollama with qwen2.5:1.5b)
-.\.venv\Scripts\python.exe scripts/evaluate.py --model qwen2.5:1.5b --split test
-```
-
-## Evaluation Results (`qwen2.5:1.5b`, Frozen 77-Case Test Set)
-
-Results from [evals/results/qwen2.5-1.5b-test.json](evals/results/qwen2.5-1.5b-test.json) on the frozen dataset ([evals/cases.jsonl](evals/cases.jsonl), SHA256 `e7562ba4f9dceb86fe893a85e1d114ea4042ba49e16fcb4cc2d29adc0f585a98`):
-
-| Metric | Baseline | Final |
+| | Model alone | With YUNO |
 |---|---:|---:|
-| Task success (with YUNO checks) | 65/77 (84%) | **72/77 (94%)** |
-| Task success (without checks) | 20/77 (26%) | 20/77 (26%) |
-| Exact changes extracted | 34/41 (83%) | **38/41 (93%)** |
-| Wrong / unrequested changes | 5/77 (6%) | **0/77 (0%)** |
-| Whole-turn latency P50 / P95 | 5,054 ms / 12,706 ms | **3,740 ms / 6,597 ms** |
+| Task done correctly | 20 / 77 (26%) | **72 / 77 (94%)** |
+| Changes extracted exactly | 15 / 41 (37%) | **38 / 41 (93%)** |
+| Wrong or unrequested changes | 56 / 77 (73%) | **0 / 77 (0%)** |
 
-These measurements apply to the defined 77-case evaluation set on `qwen2.5:1.5b` (CPU-only) and are not universal reliability guarantees.
+A full reply took 4.7 seconds at the median and 9.3 seconds at the 95th percentile. An earlier version scored 65 / 77 on these same cases and was then improved, so 94% is not a score on unseen data. [Raw results](evals/results/qwen2.5-1.5b-test.json) · [Test cases](evals/cases.jsonl)
 
-## Security Considerations & Known Limitations
+Automated tests also cover forced races, crashes and restarts, privacy, security and the interface in a real browser. Two [TLA+ models](verification) check the interruption and reminder rules. [How to run the tests](docs/TESTING.md)
 
-- **Single-process localhost design**: `EventHub`, `RateLimiter`, and `local_slots` are in-process; run with `--workers 1`.
-- **In-app reminders only**: Notifications are durable SQLite rows surfaced in the UI; email/SMS/push delivery is out of scope.
-- **Conservative regex privacy detector**: `privacy.is_private()` catches common identifiers/credentials; use the **Private** toggle for guaranteed on-device handling.
-- **Remaining external checks**: `pip-audit` requires PyPI network access (blocked in the offline sandbox), and `.gitlab-ci.yml` has not been executed on a remote GitLab runner. See [KNOWN_LIMITATIONS.md](docs/engineering/KNOWN_LIMITATIONS.md) and [SECURITY_ASSESSMENT.md](docs/engineering/SECURITY_ASSESSMENT.md).
+## Limits
+
+- **Text only.** There is no voice input.
+- **Reminders appear inside YUNO.** There is no email, SMS or push.
+- **The small model still misses things.** The 5 failed cases were requests it left out or answers it skipped.
+- **Automatic privacy detection is pattern-based.** It catches common identifiers. Turn on **Private** when it matters.
+- **One server process.** YUNO is built to run on your own computer, not to serve many users at scale.
+
+See [known limitations](docs/engineering/KNOWN_LIMITATIONS.md) and the [security assessment](docs/engineering/SECURITY_ASSESSMENT.md).
+
+## Documentation
+
+| Read this | For |
+|---|---|
+| [Architecture](ARCHITECTURE.md) | Components, message lifecycle and security boundaries |
+| [Design decisions](docs/engineering/architecture-decisions.md) | What was chosen, what was rejected and why |
+| [Verification matrix](docs/engineering/verification-matrix.md) | Which test proves which behaviour |
+| [Demo script](DEMO_SCRIPT.md) | A five-minute walkthrough |
+| [Configuration](docs/CONFIGURATION.md) · [Testing](docs/TESTING.md) · [Deployment](docs/engineering/DEPLOYMENT_GUIDE.md) | Running it yourself |
+| [Product experience](docs/product-experience/FINAL_PRODUCT_REVIEW.md) | Interface design and accessibility |
+
+Built by Suvankar Nayak for the Langent technical assignment.
