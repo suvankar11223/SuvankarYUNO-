@@ -74,13 +74,17 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     ):
         # Private turns go to this address, so it has to be this machine.
         raise ConfigError("YUNO_OLLAMA_BASE_URL must point at this computer")
+    ollama_model = env.get("YUNO_OLLAMA_MODEL") or "qwen2.5:1.5b"
+    if ollama_model.endswith(("-cloud", ":cloud")):
+        # Ollama forwards these to its own servers, so a private turn would leave the machine.
+        raise ConfigError("YUNO_OLLAMA_MODEL must be a model that runs on this computer")
     return Settings(
         data_dir=Path(env.get("YUNO_DATA_DIR") or ROOT / "data"),
         production=production,
         allowed_hosts=hosts or ("127.0.0.1", "localhost", "[::1]"),
         local_enabled=env.get("YUNO_ENABLE_LOCAL", "1") == "1",
         ollama_url=ollama_url,
-        ollama_model=env.get("YUNO_OLLAMA_MODEL") or "qwen2.5:1.5b",
+        ollama_model=ollama_model,
         local_context_tokens=number("YUNO_LOCAL_CONTEXT_TOKENS", 4096, 2048, 131_072),
         cloud_key=cloud_key,
         cloud_url=cloud_url,

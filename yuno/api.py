@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import uuid
+from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -48,6 +49,7 @@ from yuno.domain import (
     RetryReminder,
     ReviseReminder,
     RevisionConflict,
+    TooManyReplies,
 )
 from yuno.orchestrator import EventHub, Orchestrator
 from yuno.privacy import is_private
@@ -66,6 +68,8 @@ engine = Orchestrator(store, hub, settings)
 
 MAX_BODY_BYTES = 64_000
 MAX_SOCKETS_PER_USER = 10
+MAX_DUE_AT = 4_900_000_000_000  # the year 2125
+open_sockets: Counter[str] = Counter()  # including those still shaking hands
 messages_limit = security.RateLimiter(30)
 changes_limit = security.RateLimiter(120)
 accounts_limit = security.RateLimiter(30)
@@ -106,7 +110,7 @@ class ReminderChange(BaseModel):
     op: Literal["edit", "cancel", "complete", "retry"]
     expected_revision: int = Field(ge=1)
     title: Title | None = None
-    due_at: int | None = Field(default=None, gt=0, le=253_402_300_799_000)
+    due_at: int | None = Field(default=None, gt=0, le=MAX_DUE_AT)
 
 
 class MemoryChange(BaseModel):
@@ -235,6 +239,9 @@ class Guard:
             await JSONResponse({"detail": detail}, status)(scope, receive, send_guarded)
 
         try:
+            if "\\" in scope["path"]:  # on Windows a file path such as \\host\share reaches the network
+                await refuse(404, "Not found.")
+                return
             if request.method not in ("GET", "HEAD", "OPTIONS"):
                 if not _same_origin(request.headers.get("origin"), request.headers.get("host")):
                     await refuse(403, "Cross-site requests are not allowed.")
@@ -276,6 +283,8 @@ _ERRORS: dict[type[Exception], tuple[int, str]] = {
     RevisionConflict: (409, "This changed since you opened it. Check the latest version and try again."),
     OutdatedIntent: (409, "A newer change already updated this."),
     GenerationActive: (409, "A reply is already running."),
+    TooManyReplies: (
+        429, "Several of your conversations are still being answered. Wait for one, or stop it."),
     ContextLimitExceeded: (
         413, "Too many unanswered messages. Retry or discard them first."),
     DatabaseBusy: (503, "The database is busy. Nothing was changed. Try again."),
@@ -371,20 +380,7 @@ async def bootstrap(request: Request, response: Response, body: Bootstrap | None
 
 
 async def _state(user_id: str, conversation_id: str) -> dict[str, object]:
-    def read() -> dict[str, object]:
-        # Active first. In the other order, a reply committed in between is in neither.
-        active = store.active_generation(user_id, conversation_id)
-        return {
-            "conversation_id": conversation_id,
-            "transcript": store.transcript(user_id, conversation_id),
-            "active": active,
-            "conversations": store.conversations(user_id),
-            "reminders": store.reminder_feed(user_id),
-            "facts": store.memory_feed(user_id),
-            "settings": store.settings(user_id),
-        }
-
-    state = await asyncio.to_thread(read)
+    state = await asyncio.to_thread(store.workspace_state, user_id, conversation_id)
     active = state["active"]
     if isinstance(active, dict):
         live = engine.live.get(str(active["generation_id"]))
@@ -394,6 +390,11 @@ async def _state(user_id: str, conversation_id: str) -> dict[str, object]:
             if live and live.route else None
         )  # fmt: skip
     return state | {"models": await _models()}
+
+
+@app.get("/api/export")
+async def export_data(who: Who):
+    return await asyncio.to_thread(store.export_user, who[0])
 
 
 @app.get("/api/state")
@@ -488,8 +489,9 @@ async def change_reminder(action_id: str, body: ReminderChange, who: Changing):
         kind = {"cancel": CancelReminder, "complete": CompleteReminder, "retry": RetryReminder}[body.op]
         change = kind("", action_id, body.expected_revision)
     applied = await asyncio.to_thread(
-        store.user_command, who[0], body.request_id, change, f"Reminder control: {body.op}"
-    )
+        store.user_command, who[0], body.request_id, change, f"Reminder control: {body.op}",
+        is_private(body.title or ""),
+    )  # fmt: skip
     await hub.send(who[0], {"type": "workspace.changed"})
     return {"applied": applied, "reminders": await asyncio.to_thread(store.reminder_feed, who[0])}
 
@@ -508,6 +510,7 @@ async def change_memory(body: MemoryChange, who: Changing):
         body.request_id,
         FactWrite("", body.attribute, value or "", value, body.topic),
         f"Memory control: {'forget' if value is None else 'correct'} {body.attribute}",
+        is_private(f"{body.topic}: {value or ''}"),
     )
     await hub.send(who[0], {"type": "workspace.changed"})
     return {"applied": applied, "facts": await asyncio.to_thread(store.memory_feed, who[0])}
@@ -538,11 +541,20 @@ async def websocket(websocket: WebSocket):
     if (
         not who
         or not _same_origin(websocket.headers.get("origin"), websocket.headers.get("host"))
-        or len(hub.clients.get(who[0], ())) >= MAX_SOCKETS_PER_USER
+        or open_sockets[who[0]] >= MAX_SOCKETS_PER_USER
     ):
         await websocket.close(code=1008)
         return
-    user_id, conversation_id = who
+    open_sockets[who[0]] += 1  # before the handshake, which other handshakes can overtake
+    try:
+        await _serve_socket(websocket, *who)
+    finally:
+        open_sockets[who[0]] -= 1
+        if not open_sockets[who[0]]:
+            del open_sockets[who[0]]
+
+
+async def _serve_socket(websocket: WebSocket, user_id: str, conversation_id: str) -> None:
     await websocket.accept()
     # Subscribe before the snapshot. The other order would lose events between the two.
     await hub.add(user_id, websocket)

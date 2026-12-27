@@ -286,7 +286,7 @@ def test_migration_keeps_existing_data(tmp_path, monkeypatch):
                 " VALUES (?,'u','m1',?,?,?)", (name, ord(name), status, by),
             )  # fmt: skip
             conn.execute("INSERT INTO action_revisions VALUES (?,1,'u',?,99,'UTC','m1','g1')", (name, name))
-    assert database.migrate() == 4 and database.migrate() == 4
+    assert database.migrate() == 5 and database.migrate() == 5
     store = Store(database)
     assert {(r.title, str(r.status)) for r in store.reminders("u")} == {
         ("a", "scheduled"),

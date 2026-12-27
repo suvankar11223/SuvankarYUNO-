@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 from zoneinfo import ZoneInfo
 
@@ -34,11 +34,13 @@ from yuno.domain import (
     Resolution,
     ReviseReminder,
     has_cue,
+    requests,
 )
-from yuno.timeparse import resolve
+from yuno.timeparse import REPEATS, resolve, strip
 
-PROMPT_VERSION = "3"
+PROMPT_VERSION = "4"
 MAX_CHANGES = 5
+MAX_AHEAD = timedelta(days=100 * 366)
 _CUES = {
     "create": CREATE_CUES,
     "revise": REVISE_CUES,
@@ -85,6 +87,12 @@ class Plan:
 
 def local_now(timezone: str) -> datetime:
     return datetime.now(ZoneInfo(timezone)).replace(tzinfo=None, second=0, microsecond=0)
+
+
+def local_time(epoch_ms: int, zone: ZoneInfo) -> datetime:
+    """Naive local time. Dates beyond year 9000 are shown as year 9000: Windows cannot convert them."""
+    moment = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=min(epoch_ms, 221_845_392_000_000))
+    return moment.astimezone(zone).replace(tzinfo=None)
 
 
 def spoken_time(when: datetime) -> str:
@@ -135,7 +143,7 @@ def build_prompt(
         "conversation": [{item["role"]: item["content"]} for item in context.history],
         "open_reminders": [
             {"id": f"r{n}", "title": r["title"], "status": r["status"],
-             "when": datetime.fromtimestamp(int(str(r["due_at"])) / 1000, zone).strftime("%Y-%m-%dT%H:%M")}
+             "when": local_time(int(str(r["due_at"])), zone).strftime("%Y-%m-%dT%H:%M")}
             for n, r in enumerate(context.reminders, 1)
         ],
         "now": f"{now:%A %Y-%m-%dT%H:%M}",
@@ -216,22 +224,36 @@ class _Reading:
 
     def plan(self, response: str, reminders: list[dict], facts: list[dict]) -> Plan:
         for item in reminders[:MAX_CHANGES]:
-            self._reminder(item)
+            self._reminder(item, alone=len(reminders) == 1)
         for item in facts[:MAX_CHANGES]:
             self._fact(item)
+        if not (self.changes or self.facts or self.questions) and _CLAIMS.search(response):
+            self._finish_what_was_claimed()
         acted = {change.source_message_id for change in self.changes}
         return Plan(
             Outcome(self._response(response, acted), self._resolutions(acted), self.changes, self.facts),
             tuple(self.notes),
         )
 
+    def _finish_what_was_claimed(self) -> None:
+        """A small model sometimes says "I'll remind you" and leaves the change out, or gets the value
+        wrong. If the user plainly asked, take it from their words instead."""
+        if self._newest(CREATE_CUES) is not None:
+            self._create({}, "", alone=True)
+        for attribute, pattern in _PLAIN_FACTS.items():
+            for text in reversed(self.texts):
+                if requests(text, MEMORY_CUES) and (said := pattern.search(text)):
+                    self._fact({"attribute": attribute, "value": said[1]})
+                    break
+
     # --- Reminders ---
 
     def _newest(self, cues: tuple[str, ...]) -> int | None:
-        found = [i for i, text in enumerate(self.texts) if has_cue(text, cues)]
+        """The newest message that asks for this, not one that only mentions it."""
+        found = [i for i, text in enumerate(self.texts) if requests(text, cues)]
         return found[-1] if found else None
 
-    def _reminder(self, item: dict) -> None:
+    def _reminder(self, item: dict, alone: bool) -> None:
         op = str(item.get("op"))
         title = " ".join(str(item.get("title") or "").split()).strip(" .\"'")
         title = re.sub(r"^(?:to|remind me to|reminder to)\s+", "", title, flags=re.I)[:200]
@@ -248,14 +270,17 @@ class _Reading:
             source = self._newest(_CUES[op])
         assert source is not None
         if op == "create":
-            self._create(title, item, source)
+            self._create(item, title, alone)
             return
 
-        target = self._target(item, title, source)
+        target, named = self._target(item, source, _CUES[op])
+        create = self._newest(CREATE_CUES)
+        if op == "revise" and create is not None and not named:
+            self._create(item, title, alone)  # correcting a request not yet carried out
+            return
         if target is None:
-            create = self._newest(CREATE_CUES)
-            if op == "revise" and create is not None:  # correcting a request not yet carried out
-                self._create(title, item, create)
+            if op == "complete":  # "I'm done with work" is not about a reminder
+                self.notes.append("refused complete: no reminder was named")
             elif not self.context.reminders:
                 self._ask(source, "I can't find an open reminder to change.")
             else:
@@ -281,11 +306,48 @@ class _Reading:
         else:
             self._revise(title, target, source, message)
 
-    def _create(self, title: str, item: dict, source: int) -> None:
+    def _request_for(self, title: str) -> int | None:
+        """The message that asked for this reminder: the newest one whose words the title uses."""
+        asking = [i for i, text in enumerate(self.texts) if requests(text, CREATE_CUES)]
+        fitting = [i for i in asking if title and _said(title, self._topic(i))]
+        return (fitting or [None])[-1]
+
+    def _topic(self, source: int) -> str:
+        """What a request may be about: its own words, later answers, and what "it" points back to."""
+        parts = [self.texts[source], *self._follow_ups(source)]
+        if has_cue(self.texts[source], ("it", "that", "this", "them")):
+            parts += [str(h["content"]) for h in self.context.history if h["role"] == "user"]
+        if not _words(_task(self.texts[source])):  # "Set a reminder", then the task in the next message
+            parts += self.texts[source + 1 :]
+        return "\n".join(parts)
+
+    def _follow_ups(self, source: int) -> list[str]:
+        """Later messages that can change what this request says, up to the next request."""
+        later = []
+        for text in self.texts[source + 1 :]:
+            if requests(text, CREATE_CUES):
+                break
+            # An answer such as "tomorrow at 5 pm", or a correction. Not "the match starts at 8 pm".
+            corrects = requests(text, (*REVISE_CUES, "no", "wait", "sorry", "rather"))
+            if corrects or not _words(strip(text)) - _FILLER:
+                later.append(text)
+        return later
+
+    def _create(self, item: dict, title: str, alone: bool) -> None:
+        source = self._request_for(title)
+        if source is None:
+            newest = self._newest(CREATE_CUES)
+            assert newest is not None
+            if not alone:
+                self.notes.append("refused create: the user did not mention it")
+                return
+            source, title = newest, _task(self.texts[newest])  # the user's words, not the model's
+            self.notes.append("took the title from the user's message")
         if not title:
             self._ask(source, "What should I remind you about?")
             return
-        when = self._when(item, resolve(self.texts[source:], self.now), source, title)
+        texts = [self.texts[source], *self._follow_ups(source)]
+        when = self._when(item, resolve(texts, self.now, zone=self.zone), source, title)
         if when is None:
             return
         separate = has_cue(self.texts[source], SEPARATE_CUES)
@@ -315,9 +377,13 @@ class _Reading:
             self._ask(source, f"“{target['title']}” has already been delivered. "
                               "I can set a new reminder if you give me a time.")  # fmt: skip
             return
-        times = resolve(self.texts[source:], self.now, self._local(target))
+        texts = [self.texts[source], *self._follow_ups(source)]
+        times = resolve(texts, self.now, self._local(target), self.zone)
         renames = has_cue(self.texts[source], ("rename", "title", "call it", "name it", "say"))
         new_title = title if title and not _same(title, str(target["title"])) else None
+        if new_title and not _said(new_title, f"{self._topic(source)}\n{target['title']}"):
+            self.notes.append("refused a new title: the user did not say it")
+            new_title = None
         if times and not renames:
             new_title = None
         if not times and new_title:
@@ -339,6 +405,10 @@ class _Reading:
         """The one time the user's words support. The model may choose between times, not add one."""
         if len(times) > 1:
             times = tuple(t for t in times if t.strftime("%Y-%m-%dT%H:%M") == str(item.get("when"))[:16])
+        if len(times) != 1 and REPEATS.search(self.texts[source].casefold()):
+            self._ask(source, "I can't repeat reminders yet, only set one at a time. "
+                              f"When should I remind you about “{title}” once?")  # fmt: skip
+            return None
         if len(times) != 1:
             self._ask(source, f"When should I remind you about “{title}”? "
                               "Give me a day and a time, such as “tomorrow at 9 am”.")  # fmt: skip
@@ -346,32 +416,43 @@ class _Reading:
         if times[0] <= self.now:
             self._ask(source, f"{spoken_time(times[0])} has already passed. When should it be?")
             return None
+        if times[0] - self.now > MAX_AHEAD:
+            self._ask(source, f"{spoken_time(times[0])} is too far away. Is there a nearer date?")
+            return None
+        if local_time(self._epoch(times[0]), self.zone) != times[0]:
+            self._ask(source, f"{spoken_time(times[0])} doesn't exist: the clocks change then. "
+                              "What time should I use?")  # fmt: skip
+            return None
         return times[0]
 
-    def _target(self, item: dict, title: str, source: int) -> dict | None:
-        """The reminder the user means: the one their words name, or the only candidate."""
+    def _target(self, item: dict, source: int, cues: tuple[str, ...]) -> tuple[dict | None, bool]:
+        """The reminder the user means, and whether their words name it.
+
+        A name that fits no reminder means none, even if only one is open.
+        """
         open_ones = [r for r in self.context.reminders if r["status"] != "delivered"]
         pool = open_ones or list(self.context.reminders)
-        if has_cue(self.texts[source], COMPLETE_CUES):
+        if cues is COMPLETE_CUES:
             pool = list(self.context.reminders)
-        words = _words(self.texts[source])
+        request = " ".join(requests(self.texts[source], cues))
+        words = _words(strip(request)) - _FILLER
         scores = [len(words & _words(str(r["title"]))) for r in pool]
         named = [r for r, score in zip(pool, scores, strict=True) if score and score == max(scores)]
         if len(named) == 1:
-            return named[0]
+            return named[0], True
         alias = str(item.get("reminder") or "")
         chosen = None
         if re.fullmatch(r"r[1-9]\d?", alias) and int(alias[1:]) <= len(self.context.reminders):
             chosen = self.context.reminders[int(alias[1:]) - 1]
+        if named:
+            return (chosen if chosen in named else None), True
+        points = bool(_POINTER.search(request))  # "move it": the conversation says which
+        if not points and _words(strip(self.texts[source])) - _FILLER:
+            return None, False  # "cancel my gym reminder", and there is none
         if len(pool) == 1:
-            return pool[0]
-        everything = has_cue(self.texts[source], ("all", "every", "everything", "both"))
-        if chosen is not None and (chosen in named or everything):
-            return chosen
-        # "Move it": only the conversation says which, and only the model has read that.
-        if chosen is not None and not named and has_cue(self.texts[source], ("it", "that", "this")):
-            return chosen
-        return None
+            return pool[0], False
+        everything = has_cue(request, ("all", "every", "everything", "both"))
+        return (chosen if chosen in pool and (points or everything) else None), False
 
     def _ask(self, source: int, question: str) -> None:
         self.asked.add(self.ids[source])
@@ -379,8 +460,7 @@ class _Reading:
             self.questions.append(question)
 
     def _local(self, reminder: dict) -> datetime:
-        due = datetime.fromtimestamp(int(reminder["due_at"]) / 1000, self.zone)
-        return due.replace(tzinfo=None)
+        return local_time(int(reminder["due_at"]), self.zone)
 
     def _epoch(self, when: datetime) -> int:
         return int(when.replace(tzinfo=self.zone).timestamp() * 1000)
@@ -403,7 +483,8 @@ class _Reading:
         value = " ".join(str(value).split())[:500]
         for index in range(len(self.texts) - 1, -1, -1):
             quote = _evidence(self.texts[index], value)
-            if quote and has_cue(self.texts[index], MEMORY_CUES):
+            asked = requests(self.texts[index], MEMORY_CUES)
+            if quote and asked and _states(attribute, value, self.texts[index]):
                 break
         else:
             self.notes.append("refused a fact: the user did not say it or ask to keep it")
@@ -428,16 +509,20 @@ class _Reading:
 
     def _response(self, response: str, acted: set[str]) -> str:
         handled = acted | self.asked | {fact.source_message_id for fact in self.facts}
-        only_changes = (self.changes or self.questions) and handled >= {self.ids[-1]}
-        if not self.changes and not self.facts and _CLAIMS.search(response):
+        only_changes = (self.changes or self.questions or self.facts) and handled >= {self.ids[-1]}
+        words = " ".join(self.texts)
+        lists = self.context.reminders and self._newest(tuple(c for cs in _CUES.values() for c in cs)) is None
+        claims = _CLAIMS.search(response) or (_STATE.search(response) and not lists)
+        about_reminders = claims and re.search(r"\bremind", response, re.I)
+        if claims and not self.changes and (not self.facts or about_reminders):
             self.notes.append("replaced a reply that claimed a change nobody made")
-            response = "" if self.questions else (
+            response = "" if self.questions or self.facts else (
                 "I haven't changed any reminders or memory. If you want me to, tell me what to "
                 "remember, or what to remind you about and when."
             )  # fmt: skip
-        elif only_changes and (len(self.ids) == 1 or _CLAIMS.search(response)):
+        elif only_changes and (claims or (len(self.ids) == 1 and "?" not in words)):
             response = ""  # the receipt says it exactly; the model's version may have the time wrong
-        parts = [response, *(self.receipts if self.changes else ()), *self.questions]
+        parts = [response, *self.receipts, *self.questions]
         return "\n\n".join(part for part in parts if part)
 
     def _resolutions(self, acted: set[str]) -> list[Resolution]:
@@ -460,9 +545,14 @@ class _Reading:
 
 _CLAIMS = re.compile(
     r"\bi(?:'ve| have|'ll| will)?(?: just| now)? (?:set|created?|scheduled?|added?|saved?|updated?|"
-    r"cancel+(?:ed)?|moved?|rescheduled?|deleted?|removed?|noted|remind you|remember (?:that|this|your|you)|"
-    r"make a note)\b"
-    r"|\breminder (?:is |has been |was )?(?:set|created|scheduled|saved|added|updated|cancel+ed)\b",
+    r"cancel+(?:ed)?|moved?|rescheduled?|deleted?|removed?|noted|remind you|remember (?:that|this|to|your|you)|"
+    r"make a note)\b",
+    re.I,
+)
+# Also a truthful way to describe a reminder that exists, so it counts only when a change was asked for.
+_STATE = re.compile(
+    r"\breminder\b[^.!?]{0,60}?\b(?:is |has been |was |are )?(?:all )?"
+    r"(?:set|created|scheduled|saved|added|updated|cancel+ed)\b",
     re.I,
 )
 _STOP = frozenset(
@@ -470,11 +560,108 @@ _STOP = frozenset(
     " remind reminder reminders about move change cancel delete remove tomorrow today please make done"
     " mark complete completed finished forget remember prefer like".split()
 )
+# Words that ask or soften but never say which reminder is meant.
+_FILLER = frozenset(
+    word[:6]
+    for word in "actually any anymore more longer need don dont can could would should just now all every"
+    " everything both one ones mine want think instead sorry later earlier postpone push delay reschedule"
+    " shift update correct edit rename bring forward drop clear scrap rid get never mind nevermind okay yes"
+    " yeah thanks thank set another second separate different add create schedule alert notify ping nudge let"
+    " time took care already did meant same day hour hours minute minutes let lets how what there also then"
+    " too right sure maybe perhaps wait rather title call name say into onto them those these".split()
+)
+_POINTER = re.compile(
+    r"\b(?:it|that|this|them|those)\b(?=\s*(?:$|[,.!?;]|(?:to|for|at|on|by|until|please|now|instead|today|as|is"
+    r"|was|one|again|an?|back|forward|earlier|later|all|too|in|tomorrow|\d)\b))"
+)
+_ASKS = re.compile(
+    r"\b(?:(?:please|can you|could you|will you|would you) )*(?:(?:set|make|add|create|schedule|need|want)"
+    r" (?:me )?(?:a|an|another|the)? ?(?:separate |second |different )?reminder|remind me|remember"
+    r"|(?:don't|do not) let me forget|(?:alert|notify|ping|nudge) me)\b",
+    re.I,
+)
 
 
 def _words(text: str) -> set[str]:
     found = re.findall(r"\w+", text.casefold().replace("\u2019", "'"))
     return {word[:6] for word in found if len(word) > 2 and word not in _STOP and not word.isdigit()}
+
+
+def _said(title: str, text: str) -> bool:
+    """Whether every content word of a title is one the user used."""
+    said = re.findall(r"\w+", text.casefold())
+    wanted = [w for w in re.findall(r"\w+", title.casefold()) if len(w) > 2 and w not in _GLUE]
+    if not wanted:
+        return " ".join(title.casefold().split()) in " ".join(text.casefold().split())
+    return all(any(word[:4] == other[:4] for other in said) for word in wanted)
+
+
+_GLUE = frozenset(
+    "the and for with about your you my our his her their from into meeting appointment".split()
+)
+
+
+def _task(text: str) -> str:
+    """What a request asks to be reminded of, in the user's own words: the longest part that is not
+    the asking and not the time."""
+    asked = requests(text, CREATE_CUES)
+    rest = _ASKS.sub("\n", strip(asked[-1] if asked else text))
+    parts = [
+        re.sub(r"^(?:\s|,|to\b|about\b|that\b|and\b|for\b|at\b|on\b|of\b)+", "", part).strip(" ,.!?;:")
+        for part in rest.split("\n")
+    ]
+    task = re.sub(r"\s+(?:at|on|in|by|for|the|and|please)$", "", max(parts, key=len, default=""))
+    task = " ".join(task.split())[:200]
+    original = " ".join(text.split())
+    at = original.casefold().find(task)
+    return original[at : at + len(task)] if at >= 0 else task  # with the user's capitals
+
+
+# Facts stated so plainly that no model is needed. Names must be capitalised.
+_NAME = r"([A-Z][\w'-]*(?: [A-Z][\w'-]*){0,2})"
+_PLAIN_FACTS = {
+    "name": re.compile(rf"\b(?i:my name is|call me) {_NAME}"),
+    "home_city": re.compile(rf"\b(?i:i live in|i(?:'ve| have)? moved to|i(?:'m| am) based in) {_NAME}"),
+    "workplace": re.compile(rf"\b(?i:i(?: now)? work (?:at|for)) {_NAME}"),
+    "diet": re.compile(r"\b(?i:i am|i'm)(?: now| a)? ((?i:vegan|vegetarian|pescatarian|eggetarian))\b"),
+}
+
+
+# How people say each thing about themselves. "My sister lives in Berlin" says nothing about them.
+_ABOUT_ME = {
+    "name": r"\bmy (?:full |first |last )?name\b|\bcall me\b|\bi am\b|\bi'm\b",
+    "home_city": r"\bi\b.{0,40}\b(?:live|living|moved|moving|based|stay|staying|reside|from|settled)\b"
+                 r"|\bi'm (?:from|based|living)\b|\bmy (?:home|city|town)\b",
+    "workplace": r"\bi\b.{0,40}\b(?:work|working|joined|employed)\b|\bi'm (?:working|employed|at)\b"
+                 r"|\bmy (?:company|workplace|job|employer|office|work)\b",
+    "diet": r"\bi\b|\bi'm\b|\bmy diet\b",
+    "language": r"\bi\b|\bmy\b.{0,20}\blanguage\b|\b(?:reply|answer|respond|speak|talk|write)\b",
+    "other": r"",
+}  # fmt: skip
+_SOMEONE_ELSE = re.compile(
+    r"\bmy (?!name|full|first|last|home|city|town|company|workplace|job|employer|office|work|diet|language"
+    r"|preferred|favou?rite)\w+ (?:\w+ )?(?:is|are|was|lives?|works?|eats?|speaks?|moved|stays?)\b"
+    r"|\b(?:said|says|told|thinks?|asked|claims?)\b"
+)
+_NOT = r"(?:\bnot|n't|\bnever|\bno longer|\bused to|\bstopped|\bquit|\bleft)\b"
+
+
+def _states(attribute: str, value: str, text: str) -> bool:
+    """Whether the user says this about themselves, and does not deny it."""
+    folded = re.sub(r"\b(?:don't|do not|never) forget\b", "remember", text.casefold().replace("\u2019", "'"))
+    first = next(iter(re.findall(r"\w+", value.casefold())), "")
+    for clause in re.split(r"(?<=[.!?;,\n])\s|\b(?:but|and|now)\b", folded):
+        at = re.search(rf"(?<!\w){re.escape(first[:5])}", clause)
+        if at is None or clause.rstrip().endswith("?"):
+            continue
+        before = clause[: at.start()]
+        if re.search(_NOT, before) and not re.search(_NOT + r"|\bno\b", value.casefold()):
+            continue
+        mine = re.search(_ABOUT_ME[attribute], clause if attribute != "home_city" else before + first)
+        theirs = _SOMEONE_ELSE.search(before)
+        if attribute == "other" or (mine and not theirs):
+            return True
+    return False
 
 
 def _same(a: str, b: str) -> bool:

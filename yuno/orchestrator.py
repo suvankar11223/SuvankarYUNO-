@@ -11,7 +11,9 @@ import logging
 import random
 import time
 from collections import defaultdict, deque
+from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from statistics import median
 from typing import Any
 
@@ -35,6 +37,8 @@ log = logging.getLogger("yuno.engine")
 
 HEARTBEAT_S = 5.0
 SEND_TIMEOUT_S = 2.0
+MAX_REPLIES_PER_USER = 4
+MAX_LOCAL_REPLIES = 2  # the rest wait: two slow replies are better than ten stuck ones
 BACKOFF_S = 0.5
 FEEDBACK_TOKENS = 100  # a second attempt adds why the first was refused
 
@@ -54,12 +58,19 @@ class EventHub:
             del self.clients[user_id]
 
     async def send(self, user_id: str, event: dict[str, Any]) -> None:
-        for websocket in tuple(self.clients.get(user_id, ())):
-            try:
+        sockets = tuple(self.clients.get(user_id, ()))
+        await asyncio.gather(*(self._send_one(user_id, socket, event) for socket in sockets))
+
+    async def _send_one(self, user_id: str, websocket: Any, event: dict[str, Any]) -> None:
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT_S):
+                await websocket.send_json(event)
+        except Exception:  # a dead or stalled browser must not hold up the turn
+            self.remove(user_id, websocket)
+            # Close it too. A browser left connected but unsubscribed would never know to reconnect.
+            with suppress(Exception):
                 async with asyncio.timeout(SEND_TIMEOUT_S):
-                    await websocket.send_json(event)
-            except Exception:  # a dead or stalled browser must not hold up the turn
-                self.remove(user_id, websocket)
+                    await websocket.close(code=1011)
 
 
 @dataclass
@@ -81,6 +92,7 @@ class Orchestrator:
         self.tasks: dict[str, asyncio.Task] = {}  # conversation -> its newest generation's task
         self.running: dict[str, GenerationRef] = {}  # conversation -> that generation
         self.live: dict[str, Live] = {}  # generation -> streamed text
+        self.local_slots = asyncio.Semaphore(MAX_LOCAL_REPLIES)
         self.local_latency: deque[int] = deque(maxlen=5)
 
     # --- Entry points ---
@@ -89,8 +101,9 @@ class Orchestrator:
         self, user_id: str, conversation_id: str, request_id: str, text: str, private: bool
     ) -> Accepted:
         accepted = await asyncio.to_thread(
-            self.store.accept_message, user_id, conversation_id, request_id, text, private
-        )
+            self.store.accept_message, user_id, conversation_id, request_id, text, private,
+            MAX_REPLIES_PER_USER,
+        )  # fmt: skip
         if not accepted.duplicate:  # a retried request must not disturb the original
             await self._launch(accepted.generation, message_id=accepted.message_id)
         return accepted
@@ -193,7 +206,12 @@ class Orchestrator:
             heartbeat = asyncio.create_task(self._heartbeat(ref, asyncio.current_task()))
             try:
                 async with asyncio.timeout(self.settings.turn_timeout_s):
-                    await self._attempt(ref, live, avoid, feedback)
+                    plan, shows_private = await self._attempt(ref, live, avoid, feedback)
+                # Outside the time limit, and finished even if this task is cancelled meanwhile: a
+                # reply that was saved must also be announced.
+                finishing = asyncio.create_task(self._finish(ref, plan, shows_private))
+                finishing.add_done_callback(lambda done: done.cancelled() or done.exception())
+                await asyncio.shield(finishing)
                 return
             except (StaleGeneration, NotFound):
                 raise
@@ -244,7 +262,10 @@ class Orchestrator:
                 owner.cancel()
                 return
 
-    async def _attempt(self, ref: GenerationRef, live: Live, avoid: str | None, feedback: str | None) -> None:
+    async def _attempt(
+        self, ref: GenerationRef, live: Live, avoid: str | None, feedback: str | None
+    ) -> tuple[agent.Plan, bool]:
+        """One model call. Returns the checked proposal, and whether the model was shown private data."""
         context = await asyncio.to_thread(
             build_context, self.store.db, ref.user_id, ref.conversation_id, ref.generation_id
         )
@@ -253,6 +274,10 @@ class Orchestrator:
         room = s.local_context_tokens - s.max_output_tokens - FEEDBACK_TOKENS
         fitted = agent.fit_context(context, now, room)
         live.route = route = await self._choose(ref, context, live, avoid, fits_locally=fitted == context)
+        if route.provider == "cloud" and not await asyncio.to_thread(
+            self.store.reserve_cloud, ref, self.settings.cloud_daily_limit
+        ):
+            raise ProviderError("Today's cloud limit is used up")
         await self._emit(
             ref, "route.selected",
             provider=route.provider, reason=route.reason, degraded=route.degraded,
@@ -266,6 +291,21 @@ class Orchestrator:
         if provider is None:
             raise ProviderError("No model is set up to answer this. Start Ollama, or allow cloud")
 
+        if route.provider == "local":
+            async with self.local_slots:
+                return await self._ask(ref, live, route, provider, sent, now, feedback)
+        return await self._ask(ref, live, route, provider, sent, now, feedback)
+
+    async def _ask(
+        self,
+        ref: GenerationRef,
+        live: Live,
+        route: Route,
+        provider: Any,
+        sent: Context,
+        now: datetime,
+        feedback: str | None,
+    ) -> tuple[agent.Plan, bool]:
         usage, started = Usage(), time.monotonic()
         first_token: int | None = None
         pieces: list[str] = []
@@ -300,7 +340,10 @@ class Orchestrator:
         if plan.notes:
             log.info("proposal corrected", extra={"generation_id": ref.generation_id,
                                                   "notes": list(plan.notes)})  # fmt: skip
-        await asyncio.to_thread(self.store.commit, ref, plan.outcome, sent.shows_private)
+        return plan, sent.shows_private
+
+    async def _finish(self, ref: GenerationRef, plan: agent.Plan, shows_private: bool) -> None:
+        await asyncio.to_thread(self.store.commit, ref, plan.outcome, shows_private)
         await self._emit(ref, "generation.completed", response=plan.outcome.response)
 
     async def _choose(
@@ -313,10 +356,6 @@ class Orchestrator:
     ) -> Route:
         user = await asyncio.to_thread(self.store.settings, ref.user_id)
         cloud_allowed = bool(user["cloud_enabled"]) and self.cloud is not None
-        if cloud_allowed:
-            day_ago = self.store.clock() - 86_400_000
-            used = await asyncio.to_thread(self.store.cloud_attempts_since, day_ago)
-            cloud_allowed = used < self.settings.cloud_daily_limit
         health = await self.local.health() if self.local else None
         local_ok = health is not None and health.ok
         cloud_ok = cloud_allowed and not context.private

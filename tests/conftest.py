@@ -1,5 +1,6 @@
 import os
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 # yuno.security and yuno.api read these at import. Tests must never touch real data or models.
@@ -13,6 +14,7 @@ for name in ("OPENROUTER_API_KEY", "YUNO_ENV"):
 import pytest
 
 from tests.fakes import RecordingHub
+from yuno.config import load
 from yuno.db import Database
 from yuno.orchestrator import Orchestrator
 from yuno.store import Store
@@ -33,8 +35,8 @@ def user_conversation(store):
 
 @pytest.fixture
 def make_engine(store):
-    def make(local=None, cloud=None):
-        engine = Orchestrator(store, RecordingHub())
+    def make(local=None, cloud=None, hub=None, **settings):
+        engine = Orchestrator(store, hub or RecordingHub(), replace(load(), **settings))
         engine.local, engine.cloud = local, cloud
         return engine
 

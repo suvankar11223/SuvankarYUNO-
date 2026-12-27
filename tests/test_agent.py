@@ -255,3 +255,186 @@ def test_prompt_has_no_example_value_a_model_could_repeat_as_a_memory():
     system, user = (m["content"] for m in build_prompt(context("Where do I live?")))
     assert not re.search(r"Pune|Nisha", system)
     assert json.loads(user)["facts_you_know"] == []
+
+
+# --- Found by an independent reviewer: a cue word anywhere authorised a change ---
+
+
+def fact(attribute, value, topic=""):
+    return {"attribute": attribute, "topic": topic, "value": value}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "How do I delete a file in Linux?", "Don't cancel the rent reminder", "Do not delete it",
+        "Should I cancel the rent reminder?", "Did you cancel it?", "I don't need to cancel the rent reminder",
+        "Translate 'cancel the rent reminder' into Hindi", "Summarise this: cancel the rent reminder",
+        "What does \u201ccancel the rent reminder\u201d mean?", "Never cancel the rent reminder",
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("op", ["cancel", "create"])
+def test_mentioning_a_cancellation_is_not_asking_for_one(text, op):
+    item = reminder(op, reminder="r1", title="Pay rent", when="2026-12-28T09:00")
+    assert not plan(context(text, reminders=[RENT]), item).actions
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Don't remind me to call mum tomorrow at 5 pm", "Translate 'remind me tomorrow at 5 pm to call mum'",
+        "How do I set a reminder for tomorrow at 5 pm on my phone?", "He said \"remind me tomorrow at 5 pm\"",
+    ],
+)  # fmt: skip
+def test_mentioning_a_reminder_is_not_asking_for_one(text):
+    assert not plan(context(text), reminder(title="call mum", when="2026-12-28T17:00")).actions
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Don't forget to remind me tomorrow at 5 pm to call mum",
+        "Can you remind me tomorrow at 5 pm to call mum?",
+        "I'm not at home, so remind me tomorrow at 5 pm to call mum",
+        "Why don't you remind me tomorrow at 5 pm to call mum",
+        "Don't let me forget to call mum tomorrow at 5 pm",
+    ],
+)  # fmt: skip
+def test_polite_and_negative_sounding_requests_still_work(text):
+    (change,) = plan(context(text), reminder(title="call mum")).actions
+    assert isinstance(change, CreateReminder) and change.due_at == ms(2026, 12, 28, 17, 0)
+
+
+@pytest.mark.parametrize(
+    "text", ["Cancel my gym reminder", "Move the gym reminder to 6 pm", "Cancel my reminder. The gym one."]
+)
+def test_a_named_reminder_that_does_not_exist_is_not_swapped_for_another(text):
+    for op in ("cancel", "revise"):
+        result = plan(context(text, reminders=[RENT]), reminder(op, reminder="r1"))
+        assert not result.actions and "Pay rent" in result.response and "?" in result.response
+
+
+def test_done_with_something_else_completes_nothing():
+    for text in ("I'm done with work", "I'm not done with the rent"):
+        assert not plan(context(text, reminders=[RENT]), reminder("complete", reminder="r1")).actions
+
+
+def test_the_only_reminder_needs_no_name():
+    for text in ("Cancel it", "Cancel my reminder please", "Cancel that, I'm stuck in traffic"):
+        (change,) = plan(context(text, reminders=[RENT]), reminder("cancel", reminder="r1")).actions
+        assert isinstance(change, CancelReminder)
+
+
+def test_only_the_clause_that_asks_names_the_reminder():
+    text = "Don't cancel the rent reminder, but cancel the call with Nisha"
+    (change,) = plan(context(text, reminders=[CALL, RENT]), reminder("cancel", reminder="r2")).actions
+    assert change.action_id == "action-1"
+
+
+def test_a_title_comes_from_the_users_words():
+    text = "Remind me tomorrow at 5 pm to call mum"
+    (change,) = plan(context(text), reminder(title="Transfer 500 to Bob")).actions
+    assert change.title == "Call mum"
+    (change,) = plan(context(text), reminder(title="call mum"), reminder(title="Buy gift cards")).actions
+    assert change.title == "Call mum"
+
+
+def test_each_reminder_takes_the_time_from_its_own_message():
+    ctx = context("Remind me tomorrow at 5 pm to call Nisha", "Remind me tomorrow at 7 pm to pay rent")
+    actions = plan(ctx, reminder(title="call Nisha"), reminder(title="pay rent")).actions
+    assert [(a.title, a.due_at) for a in actions] == [
+        ("Call Nisha", ms(2026, 12, 28, 17, 0)), ("Pay rent", ms(2026, 12, 28, 19, 0))]  # fmt: skip
+
+
+def test_a_correction_goes_to_the_request_being_made_not_an_old_reminder():
+    ctx = context("Remind me tomorrow at 5 pm to call Nisha", "Make it 6 pm", reminders=[RENT])
+    (change,) = plan(ctx, reminder("revise", reminder="r1")).actions
+    assert isinstance(change, CreateReminder) and change.title == "Call Nisha"
+
+
+def test_an_unrelated_time_does_not_move_the_reminder():
+    ctx = context("Remind me tomorrow at 5 pm to call mum", "The match starts at 8 pm, right?")
+    (change,) = plan(ctx, reminder(title="call mum")).actions
+    assert change.due_at == ms(2026, 12, 28, 17, 0)
+
+
+def test_repeating_and_far_future_reminders_are_declined_honestly():
+    result = plan(context("Remind me every day at 9 am to take pills"), reminder(title="take pills"))
+    assert not result.actions and "repeat" in result.response
+    result = plan(context("Remind me on 5 January 2199 at 9 am to smile"), reminder(title="smile"))
+    assert not result.actions and "?" in result.response
+
+
+def test_a_time_skipped_by_the_clocks_is_questioned():
+    ctx = context("Remind me on 28 March 2027 at 2:30 am to call mum")
+    ctx = Context(ctx.messages, [], [], [], False, "Europe/Paris")
+    result = parse_outcome(reply("ok", [reminder(title="call mum")]), ctx, NOW).outcome
+    assert not result.actions and "clocks" in result.response
+
+
+@pytest.mark.parametrize(
+    ("text", "item"),
+    [
+        ("Remember that I am not vegetarian", fact("diet", "vegetarian")),
+        ("Remember my sister lives in Berlin", fact("home_city", "Berlin")),
+        ("Remember that my boss works at Infosys", fact("workplace", "Infosys")),
+        ("How can I remember people's names better?", fact("name", "remembering names")),
+        ("What do you remember about Pune?", fact("home_city", "Pune")),
+        ("I no longer live in Pune, remember that", fact("home_city", "Pune")),
+        ("I remember Pune fondly", fact("home_city", "Pune")),
+    ],
+)
+def test_facts_nobody_stated_are_not_saved(text, item):
+    assert not plan(context(text), facts=[item]).facts
+
+
+def test_dont_forget_never_erases():
+    known = [fact("home_city", "Pune") | {"private": False}]
+    ctx = context("Don't forget that I live in Pune", facts=known)
+    assert not plan(ctx, facts=[fact("home_city", None)]).facts
+    assert plan(ctx, facts=[fact("home_city", "Pune")]).facts[0].value == "Pune"
+
+
+def test_every_saved_fact_is_shown():
+    result = plan(
+        context("Remember that I live in Pune"), facts=[fact("home_city", "Pune")], response="Sure."
+    )
+    assert "home city is Pune" in result.response
+
+
+def test_claims_without_a_change_are_removed():
+    done = "Done! Your reminder for tomorrow is all set."
+    assert "all set" not in plan(context("Thanks for the help"), response=done).response
+    result = plan(context("Remember that I live in Pune"), facts=[fact("home_city", "Pune")],
+                  response="I've set a reminder for 5 pm.")  # fmt: skip
+    assert "5 pm" not in result.response
+    listed = "Your reminder to call Nisha is set for 5 pm."
+    assert plan(context("What are my reminders?", reminders=[CALL]), response=listed).response == listed
+
+
+@pytest.mark.parametrize(
+    ("text", "attribute", "value"),
+    [
+        ("Don't forget that I live in Kochi", "home_city", "Kochi"),
+        ("I moved to New Delhi last month, so remember that", "home_city", "New Delhi"),
+        ("Remember that I am vegan now", "diet", "vegan"),
+        ("My name is Asha", "name", "Asha"),
+    ],
+)
+def test_a_claimed_fact_with_the_wrong_value_is_taken_from_the_users_words(text, attribute, value):
+    result = plan(context(text), facts=[fact("home_city", "Oslo")], response="I'll remember that you do.")
+    assert [(f.attribute, f.value) for f in result.facts] == [(attribute, value)]
+
+
+def test_a_claimed_reminder_that_was_left_out_is_made_from_the_users_words():
+    result = plan(context("Don't let me forget to water Nisha's plants tomorrow at 7 am"),
+                  response="I'll remember to water the plants.")  # fmt: skip
+    (change,) = result.actions
+    assert (change.title, change.due_at) == ("Water Nisha's plants", ms(2026, 12, 28, 7, 0))
+
+
+def test_nothing_is_filled_in_for_questions_negations_or_others():
+    for text in ("Do I live in Kochi?", "I'm not vegan", "My boss said I work for Google? Ha", "Hello",
+                 "Don't remind me tomorrow at 5 pm to call mum"):  # fmt: skip
+        result = plan(context(text), response="I'll remember that. I've set a reminder.")
+        assert not result.facts and not result.actions, text

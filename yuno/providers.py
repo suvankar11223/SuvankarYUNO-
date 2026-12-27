@@ -194,11 +194,15 @@ class OllamaProvider(_HttpProvider):
             async with self._client(2.0) as client:
                 response = await client.get(self.config.base_url + "/api/tags")
                 response.raise_for_status()
-                names = {str(item["name"]) for item in response.json()["models"]}
+                models = response.json()["models"]
+                names = {str(item["name"]) for item in models}
+                remote = {str(item["name"]) for item in models if item.get("remote_host")}
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return Health(False, "Ollama is not running")
         if model not in names and f"{model}:latest" not in names:
             return Health(False, f"{model} is not installed. Run: ollama pull {model}")
+        if model in remote or f"{model}:latest" in remote:
+            return Health(False, f"{model} runs on Ollama's servers, not on this computer")
         return Health(True, f"{model} is ready")
 
 

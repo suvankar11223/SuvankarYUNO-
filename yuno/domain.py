@@ -87,6 +87,62 @@ def has_cue(text: str, cues: tuple[str, ...]) -> bool:
     return any(re.search(rf"(?<!\w){re.escape(cue)}(?!\w)", folded) for cue in cues)
 
 
+_CURLY_QUOTED = re.compile(r"\u201c[^\u201d]*\u201d|\u2018.*?\u2019(?!\w)", re.S)
+_QUOTED = re.compile(r"\"[^\"]*\"|(?<!\w)'.*?'(?!\w)|`[^`]*`", re.S)
+# "Summarise this: ..." makes everything after it somebody else's words.
+_ABOUT_TEXT = re.compile(
+    r"(?:^|(?<=[.!?\n,]))\s*(?:(?:please|and|can you|could you|will you|would you) )*"
+    r"(?:translate|summari[sz]e|rewrite|rephrase|paraphrase|proofread|explain|analy[sz]e|repeat after)\b"
+    r"(?:.*?:.*|[^.!?\n]*)", re.S,
+)  # fmt: skip
+_CLAUSE_END = re.compile(
+    r"(?<=[!?;\n])|\.(?=\s|$)|,?\s+(?=but\b|then\b|so\b)|,\s+(?=and\b|please\b|just\b|instead\b)"
+    r"|\s+(?=and (?:please |then )?(?:remind|cancel|delete|move|remember|set|change)\b)"
+)
+_QUESTION = re.compile(
+    r"\s*(?:(?:and|but|so|then|ok|okay|hey|hi|also|well),?\s+)*"
+    r"(?:how (?!about\b)|what(?! about\b)|why (?!don't you\b|not\b)|who\b|which\b|whose\b|where\b"
+    r"|when (?:did|do|does|is|are|was|were|will|should|can)\b"
+    r"|(?:did|does|do|is|are|was|were|has|have|had|should|am)"
+    r" (?:i|you|we|they|he|she|it|the|my|there|this|that)\b)"
+)
+# "don't cancel", "never delete", "no need to move". A comma or "but" ends its reach.
+_NEGATED = re.compile(
+    r"(?:\b(?:not|never|without|no need to|refuse to|i remember|(?:didn't|did not) ask)|n't)(?! you\b)"
+    r"(?:\s+\w+){0,3}\s*$"
+)
+# "Move the gym reminder to 6 pm" talks about one that exists; "a reminder to stretch" asks for one.
+_EXISTING = re.compile(r"\b(?:the|my|that|this|your|our)\s+(?:\S+\s+){0,4}$")
+_NEEDLESS = re.compile(r"\s+to (?:cancel|delete|remove|drop|clear|scrap)\b")
+
+
+def requests(text: str, cues: tuple[str, ...]) -> list[str]:
+    """The clauses of the user's message that ask for this. Empty means nothing authorises it.
+
+    A cue is not a request when it is quoted, negated or inside a question about something, such as
+    "How do I delete a file?". When in doubt the answer is no: YUNO then asks or does nothing.
+    """
+    folded = _CURLY_QUOTED.sub(" ", text.casefold()).replace("\u2019", "'")
+    folded = re.sub(r"\b([ap])\. ?m\b\.?", r"\1m", _ABOUT_TEXT.sub(" ", _QUOTED.sub(" ", folded)))
+    # "don't forget to remind me" asks for it. "don't let me forget" is a cue of its own.
+    folded = re.sub(r"\b(?:don't|do not|never) forget\b", "remember", folded)
+    found = []
+    for clause in _CLAUSE_END.split(folded):
+        if _QUESTION.match(clause):
+            continue
+        for cue in cues:
+            hits = re.finditer(rf"(?<!\w){re.escape(cue)}(?!\w)", clause)
+            if any(
+                not _NEGATED.search(clause[: hit.start()])
+                and not (cue.startswith("reminder ") and _EXISTING.search(clause[: hit.start()]))
+                and not (cue.endswith("need") and _NEEDLESS.match(clause[hit.end() :]))
+                for hit in hits
+            ):
+                found.append(clause.strip())
+                break
+    return found
+
+
 class YunoError(Exception):
     """Base for expected failures. The transaction that raised it wrote nothing."""
 
@@ -103,12 +159,20 @@ class ContextLimitExceeded(YunoError):
     """The unresolved message context exceeded its bounded budget."""
 
 
+class TooManyReplies(YunoError):
+    """This user already has the most replies that may run at once."""
+
+
 class StaleGeneration(YunoError):
     """The generation or attempt is no longer the current one."""
 
 
 class GenerationActive(YunoError):
     """The conversation already has an active generation."""
+
+
+class TooManyReplies(YunoError):
+    """This user already has the maximum number of active replies running."""
 
 
 class InvalidOutcome(YunoError):
@@ -274,7 +338,7 @@ def validate_outcome(outcome: Outcome, inputs: dict[str, tuple[int, str]], trigg
             raise InvalidOutcome("other memory facts require a topic")
         if len(fact.topic) > 80:
             raise InvalidOutcome("a memory topic cannot exceed 80 characters")
-        if not has_cue(inputs[fact.source_message_id][1], MEMORY_CUES):
+        if not requests(inputs[fact.source_message_id][1], MEMORY_CUES):
             raise InvalidOutcome(
                 "persistent memory requires an explicit memory request or stable profile statement"
             )
@@ -298,14 +362,14 @@ def validate_outcome(outcome: Outcome, inputs: dict[str, tuple[int, str]], trigg
         source_text = inputs[change.source_message_id][1]
         if isinstance(change, RetryReminder):
             raise InvalidOutcome("only the user's own control can retry a delivery")
-        if isinstance(change, CancelReminder) and not has_cue(source_text, CANCEL_CUES):
+        if isinstance(change, CancelReminder) and not requests(source_text, CANCEL_CUES):
             raise InvalidOutcome("cancelling a reminder requires a cancel instruction")
-        if isinstance(change, CompleteReminder) and not has_cue(source_text, COMPLETE_CUES):
+        if isinstance(change, CompleteReminder) and not requests(source_text, COMPLETE_CUES):
             raise InvalidOutcome("completing a reminder requires the user to say it is done")
         if isinstance(change, CreateReminder):
-            if not has_cue(source_text, CREATE_CUES):
+            if not requests(source_text, CREATE_CUES):
                 raise InvalidOutcome("creating a reminder requires an explicit reminder instruction")
-            if change.separate and not has_cue(source_text, SEPARATE_CUES):
+            if change.separate and not requests(source_text, SEPARATE_CUES):
                 raise InvalidOutcome("separate reminders require an explicit user instruction")
             if not change.title.strip() or len(change.title) > 200:
                 raise InvalidOutcome("a reminder needs a title of at most 200 characters")
@@ -318,7 +382,7 @@ def validate_outcome(outcome: Outcome, inputs: dict[str, tuple[int, str]], trigg
             except (ZoneInfoNotFoundError, ValueError) as exc:
                 raise InvalidOutcome("reminder timezone must be a valid IANA timezone") from exc
         if isinstance(change, ReviseReminder):
-            if not has_cue(source_text, REVISE_CUES):
+            if not requests(source_text, REVISE_CUES):
                 raise InvalidOutcome("revising a reminder requires a correction instruction")
             if change.expected_revision < 1:
                 raise InvalidOutcome("reminder revision must be positive")

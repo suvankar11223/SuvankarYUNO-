@@ -37,6 +37,7 @@ from yuno.domain import (
     RevisionConflict,
     StaleClaim,
     StaleGeneration,
+    TooManyReplies,
     digest,
     outcome_digest,
     validate_outcome,
@@ -150,25 +151,11 @@ class Store:
     def conversations(self, user_id: str) -> list[dict[str, object]]:
         """Newest activity first. The title is the first thing the user said."""
         with self.db.read() as conn:
-            rows = conn.execute(
-                "SELECT c.id, c.created_at,"
-                " (SELECT substr(text, 1, 80) FROM messages WHERE conversation_id = c.id"
-                "  ORDER BY user_seq LIMIT 1) AS title,"
-                " (SELECT MAX(created_at) FROM messages WHERE conversation_id = c.id) AS last_at"
-                " FROM conversations c WHERE c.user_id = ? AND c.kind = 'chat'"
-                " ORDER BY COALESCE(last_at, c.created_at) DESC LIMIT 50",
-                (user_id,),
-            ).fetchall()
-        return [dict(row) for row in rows]
+            return _conversations(conn, user_id)
 
     def settings(self, user_id: str) -> dict[str, object]:
         with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT timezone, cloud_enabled FROM users WHERE id = ?", (user_id,)
-            ).fetchone()
-        if row is None:
-            raise NotFound("user")
-        return {"timezone": row["timezone"], "cloud_enabled": bool(row["cloud_enabled"])}
+            return _settings(conn, user_id)
 
     def update_settings(
         self, user_id: str, timezone: str | None = None, cloud_enabled: bool | None = None
@@ -206,7 +193,12 @@ class Store:
                 conn.execute(f"DELETE FROM {table} WHERE {where}", (user_id,))
 
     def user_command(
-        self, user_id: str, request_id: str, change: ActionChange | FactWrite, summary: str
+        self,
+        user_id: str,
+        request_id: str,
+        change: ActionChange | FactWrite,
+        summary: str,
+        private: bool = False,
     ) -> bool:
         """Apply one change the user made with a control in the interface.
 
@@ -253,11 +245,11 @@ class Store:
                 (generation_id, user_id, controls, revision, message_id, payload, now),
             )
             change = replace(change, source_message_id=message_id)
-            # An edit keeps the label the reminder or fact already has.
+            # An edit can add the private label, never remove it.
             if isinstance(change, FactWrite):
-                _apply_fact(conn, user_id, generation_id, change, seq, now, private=False)
+                _apply_fact(conn, user_id, generation_id, change, seq, now, private=private)
             else:
-                _apply_action(conn, user_id, generation_id, change, seq, now, private=False)
+                _apply_action(conn, user_id, generation_id, change, seq, now, private=private)
             return True
 
     # --- Messages, generations and attempts ---
@@ -269,6 +261,7 @@ class Store:
         client_request_id: str,
         text: str,
         is_private: bool = False,
+        max_replies: int | None = None,
     ) -> Accepted:
         """Store the instruction durably, then replace the conversation's active generation.
 
@@ -285,6 +278,15 @@ class Store:
                 if known["payload_digest"] != payload:
                     raise RequestConflict(client_request_id)
                 return Accepted(known["id"], _first_generation(conn, known["id"]), duplicate=True)
+
+            if max_replies is not None:
+                elsewhere = conn.execute(
+                    "SELECT COUNT(*) FROM generations"
+                    " WHERE user_id = ? AND status = 'active' AND conversation_id <> ?",
+                    (user_id, conversation_id),
+                ).fetchone()[0]
+                if elsewhere >= max_replies:
+                    raise TooManyReplies(user_id)
 
             open_context = conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(length(text)),0) FROM messages "
@@ -397,12 +399,20 @@ class Store:
                  metrics.latency_ms, metrics.input_tokens, metrics.output_tokens, ref.attempt_id),
             )  # fmt: skip
 
-    def cloud_attempts_since(self, since: int) -> int:
-        with self.db.read() as conn:
-            return conn.execute(
+    def reserve_cloud(self, ref: GenerationRef, limit: int) -> bool:
+        """Take one of the day's cloud calls before making it. Counting and taking are one step, so
+        turns that run together cannot all see the last free place."""
+        now = self.clock()
+        with self.db.write() as conn:
+            _check_current(conn, ref)
+            used = conn.execute(
                 "SELECT COUNT(*) FROM attempts WHERE provider = 'cloud' AND created_at >= ?",
-                (since,),
+                (now - 86_400_000,),
             ).fetchone()[0]
+            if used >= limit:
+                return False
+            conn.execute("UPDATE attempts SET provider = 'cloud' WHERE id = ?", (ref.attempt_id,))
+            return True
 
     def recover_expired(self) -> list[GenerationRef]:
         """Restart work whose worker stopped renewing its lease. See `settle_expired`."""
@@ -618,70 +628,50 @@ class Store:
     def reminder_feed(self, user_id: str) -> list[dict[str, Any]]:
         """Reminders for the interface, open ones first, with where each one came from."""
         with self.db.read() as conn:
-            rows = conn.execute(
-                "SELECT a.id, a.status, a.current_revision AS revision, a.version, r.title,"
-                " r.due_at, r.timezone, a.is_private, a.updated_at, m.text AS source_text,"
-                " (SELECT MAX(created_at) FROM notifications n WHERE n.action_id = a.id) AS delivered_at"
-                " FROM actions a JOIN action_revisions r"
-                " ON r.action_id = a.id AND r.revision = a.current_revision"
-                " JOIN messages m ON m.id = a.origin_message_id WHERE a.user_id = ?"
-                " ORDER BY a.status NOT IN ('scheduled', 'delivering', 'failed'),"
-                " CASE WHEN a.status IN ('scheduled', 'delivering', 'failed') THEN r.due_at"
-                " ELSE -a.updated_at END LIMIT 200",
-                (user_id,),
-            ).fetchall()
-        return [dict(row) | {"is_private": bool(row["is_private"])} for row in rows]
+            return _reminder_feed(conn, user_id)
 
     def memory_feed(self, user_id: str) -> list[dict[str, Any]]:
         """Current facts with the words that justify each one, and how often each was corrected."""
         with self.db.read() as conn:
-            rows = conn.execute(
-                "SELECT f.attribute, f.topic, f.value, f.quote, f.is_private, f.created_at,"
-                " c.kind = 'controls' AS edited_by_hand,"
-                " (SELECT COUNT(*) FROM memory_facts o WHERE o.user_id = f.user_id"
-                "  AND o.attribute = f.attribute AND o.topic = f.topic) - 1 AS corrections"
-                " FROM memory_facts f JOIN messages m ON m.id = f.source_message_id"
-                " JOIN conversations c ON c.id = m.conversation_id"
-                " WHERE f.user_id = ? AND f.status = 'current' ORDER BY f.attribute, f.topic",
-                (user_id,),
-            ).fetchall()
-        return [
-            dict(row) | {"is_private": bool(row["is_private"]), "edited_by_hand": bool(row["edited_by_hand"])}
-            for row in rows
-        ]
+            return _memory_feed(conn, user_id)
 
     def transcript(self, user_id: str, conversation_id: str) -> list[dict[str, object]]:
         """Each message once, in order, with the reply it triggered and what that reply changed."""
         with self.db.read() as conn:
-            _own_conversation(conn, user_id, conversation_id)
-            rows = conn.execute(
-                "SELECT m.id, m.client_request_id AS client_message_id, m.text, m.status, m.is_private,"
-                " m.created_at, g.id AS generation_id, r.text AS reply, r.is_private AS reply_private,"
-                " r.created_at AS replied_at, a.provider, a.model, a.route_reason, a.latency_ms"
-                " FROM messages m"
-                " LEFT JOIN generations g ON g.trigger_message_id = m.id AND g.status = 'committed'"
-                " LEFT JOIN responses r ON r.generation_id = g.id"
-                " LEFT JOIN attempts a ON a.generation_id = g.id AND a.status = 'committed'"
-                " WHERE m.conversation_id = ? ORDER BY m.user_seq",
-                (conversation_id,),
-            ).fetchall()
-            effects = _effects(conn, [row["generation_id"] for row in rows if row["generation_id"]])
-        return [
-            dict(row)
-            | {"is_private": bool(row["is_private"]), "reply_private": bool(row["reply_private"]),
-               "effects": effects.get(row["generation_id"], [])}
-            for row in rows
-        ]  # fmt: skip
+            return _transcript(conn, user_id, conversation_id)
 
     def active_generation(self, user_id: str, conversation_id: str) -> dict[str, object] | None:
         with self.db.read() as conn:
-            _own_conversation(conn, user_id, conversation_id)
-            row = conn.execute(
-                "SELECT id AS generation_id, revision FROM generations"
-                " WHERE conversation_id = ? AND status = 'active'",
-                (conversation_id,),
-            ).fetchone()
-        return dict(row) if row else None
+            return _active_generation(conn, user_id, conversation_id)
+
+    def workspace_state(self, user_id: str, conversation_id: str) -> dict[str, object]:
+        """Read the entire workspace from a single consistent SQLite snapshot (no torn reads)."""
+        with self.db.read() as conn:
+            return {
+                "conversation_id": conversation_id,
+                "transcript": _transcript(conn, user_id, conversation_id),
+                "active": _active_generation(conn, user_id, conversation_id),
+                "conversations": _conversations(conn, user_id),
+                "reminders": _reminder_feed(conn, user_id),
+                "facts": _memory_feed(conn, user_id),
+                "settings": _settings(conn, user_id),
+            }
+
+    def export_user(self, user_id: str) -> dict[str, object]:
+        """Export one user's conversations, reminders, and memory from a single snapshot."""
+        with self.db.read() as conn:
+            user_settings = _settings(conn, user_id)
+            chats = _conversations(conn, user_id)
+            return {
+                "user_id": user_id,
+                "exported_at": self.clock(),
+                "settings": user_settings,
+                "facts": _memory_feed(conn, user_id),
+                "reminders": _reminder_feed(conn, user_id),
+                "conversations": [
+                    c | {"messages": _transcript(conn, user_id, str(c["id"]))} for c in chats
+                ],
+            }
 
     def activity(self, user_id: str, limit: int = 60) -> dict[str, object]:
         """What the assistant did and why: model runs, and every reminder state change."""
@@ -758,6 +748,93 @@ def _own_conversation(
     ).fetchone()
     if row is None or (chat_only and row["kind"] != "chat"):
         raise NotFound("conversation")
+
+
+def _conversations(conn: sqlite3.Connection, user_id: str) -> list[dict[str, object]]:
+    rows = conn.execute(
+        "SELECT c.id, c.created_at,"
+        " (SELECT substr(text, 1, 80) FROM messages WHERE conversation_id = c.id"
+        "  ORDER BY user_seq LIMIT 1) AS title,"
+        " (SELECT MAX(created_at) FROM messages WHERE conversation_id = c.id) AS last_at"
+        " FROM conversations c WHERE c.user_id = ? AND c.kind = 'chat'"
+        " ORDER BY COALESCE(last_at, c.created_at) DESC LIMIT 50",
+        (user_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _settings(conn: sqlite3.Connection, user_id: str) -> dict[str, object]:
+    row = conn.execute("SELECT timezone, cloud_enabled FROM users WHERE id = ?", (user_id,)).fetchone()
+    if row is None:
+        raise NotFound("user")
+    return {"timezone": row["timezone"], "cloud_enabled": bool(row["cloud_enabled"])}
+
+
+def _reminder_feed(conn: sqlite3.Connection, user_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT a.id, a.status, a.current_revision AS revision, a.version, r.title,"
+        " r.due_at, r.timezone, a.is_private, a.updated_at, m.text AS source_text,"
+        " (SELECT MAX(created_at) FROM notifications n WHERE n.action_id = a.id) AS delivered_at"
+        " FROM actions a JOIN action_revisions r"
+        " ON r.action_id = a.id AND r.revision = a.current_revision"
+        " JOIN messages m ON m.id = a.origin_message_id WHERE a.user_id = ?"
+        " ORDER BY a.status NOT IN ('scheduled', 'delivering', 'failed'),"
+        " CASE WHEN a.status IN ('scheduled', 'delivering', 'failed') THEN r.due_at"
+        " ELSE -a.updated_at END LIMIT 200",
+        (user_id,),
+    ).fetchall()
+    return [dict(row) | {"is_private": bool(row["is_private"])} for row in rows]
+
+
+def _memory_feed(conn: sqlite3.Connection, user_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT f.attribute, f.topic, f.value, f.quote, f.is_private, f.created_at,"
+        " c.kind = 'controls' AS edited_by_hand,"
+        " (SELECT COUNT(*) FROM memory_facts o WHERE o.user_id = f.user_id"
+        "  AND o.attribute = f.attribute AND o.topic = f.topic) - 1 AS corrections"
+        " FROM memory_facts f JOIN messages m ON m.id = f.source_message_id"
+        " JOIN conversations c ON c.id = m.conversation_id"
+        " WHERE f.user_id = ? AND f.status = 'current' ORDER BY f.attribute, f.topic",
+        (user_id,),
+    ).fetchall()
+    return [
+        dict(row) | {"is_private": bool(row["is_private"]), "edited_by_hand": bool(row["edited_by_hand"])}
+        for row in rows
+    ]
+
+
+def _transcript(conn: sqlite3.Connection, user_id: str, conversation_id: str) -> list[dict[str, object]]:
+    _own_conversation(conn, user_id, conversation_id)
+    rows = conn.execute(
+        "SELECT m.id, m.client_request_id AS client_message_id, m.text, m.status, m.is_private,"
+        " m.created_at, g.id AS generation_id, r.text AS reply, r.is_private AS reply_private,"
+        " r.created_at AS replied_at, a.provider, a.model, a.route_reason, a.latency_ms"
+        " FROM messages m"
+        " LEFT JOIN generations g ON g.trigger_message_id = m.id AND g.status = 'committed'"
+        " LEFT JOIN responses r ON r.generation_id = g.id"
+        " LEFT JOIN attempts a ON a.generation_id = g.id AND a.status = 'committed'"
+        " WHERE m.conversation_id = ? ORDER BY m.user_seq",
+        (conversation_id,),
+    ).fetchall()
+    effects = _effects(conn, [row["generation_id"] for row in rows if row["generation_id"]])
+    return [
+        dict(row)
+        | {"is_private": bool(row["is_private"]), "reply_private": bool(row["reply_private"]),
+           "effects": effects.get(row["generation_id"], [])}
+        for row in rows
+    ]  # fmt: skip
+
+
+def _active_generation(
+    conn: sqlite3.Connection, user_id: str, conversation_id: str
+) -> dict[str, object] | None:
+    _own_conversation(conn, user_id, conversation_id)
+    row = conn.execute(
+        "SELECT id AS generation_id, revision FROM generations"
+        " WHERE conversation_id = ? AND status = 'active'",
+        (conversation_id,),
+    ).fetchone()
+    return dict(row) if row else None
 
 
 def _next_seq(conn: sqlite3.Connection, user_id: str) -> int:
