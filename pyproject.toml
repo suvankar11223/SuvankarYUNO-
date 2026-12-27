@@ -22,7 +22,12 @@ include = ["yuno*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra --strict-markers --timeout=60"
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # Both are only about the inside of starlette.testclient. YUNO itself keeps using httpx.
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+    "ignore:The anyio.abc.BlockingPortal alias is deprecated",
+]
 
 [tool.ruff]
 line-length = 110
