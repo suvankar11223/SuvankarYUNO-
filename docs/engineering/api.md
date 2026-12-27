@@ -28,7 +28,7 @@ retrying the same request after a network failure.
 
 ```
 conversation_id
-transcript[]     {id, text, status, is_private, created_at, generation_id, reply, reply_private, replied_at,
+transcript[]     {id, client_message_id, text, status, is_private, created_at, generation_id, reply, reply_private, replied_at,
                   provider, model, route_reason, latency_ms, effects[]}   one per message, oldest first
   status         pending | awaiting_clarification | acted | answered | replaced | abandoned
   effects[]      {kind: reminder_created|reminder_changed, title, due_at, timezone, action_id}
@@ -65,9 +65,9 @@ On every (re)connect, fetch state: events sent while disconnected are not replay
 | `text.delta` | `offset, text` | Append only if `offset` equals the length already shown; otherwise fetch state |
 | `generation.reset` | `reason` | Clear the partial text; another attempt follows |
 | `generation.completed` | `response` | Final text. It may differ from the streamed text and replaces it |
-| `generation.failed` | `error` | |
-| `generation.stopped` | | |
+| `generation.failed` | `error` | No `revision` when a dead worker's turn was given up |
+| `generation.stopped` | | No `revision`: match it by `generation_id` |
 | `notification` | `action_id, revision, title` | A reminder is due (no session fields) |
-| `workspace.changed` | | Reminders or memory changed in another tab (no session fields) |
+| `workspace.changed` | | Reminders, memory, settings or the conversation list changed, or the account was deleted (no session fields) |
 
 The client may send `{"type": "ping"}` and gets `{"type": "pong"}`.

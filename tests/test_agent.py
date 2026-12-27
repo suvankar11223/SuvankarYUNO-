@@ -81,7 +81,7 @@ def test_answering_the_question_completes_the_reminder():
 
 
 def test_create_without_a_request_is_refused_and_the_claim_removed():
-    result = plan(context("My dentist is on Monday at 9 am"), reminder(title="dentist", when="2026-12-28T09:00"),
+    result = plan(context("My dentist is on Monday at 9 am"), reminder(title="dentist", when="2026-12-28T09:00"),  # noqa: E501
                   response="I've set a reminder for the dentist.")  # fmt: skip
     assert not result.actions and "haven't changed" in result.response
 

@@ -77,7 +77,7 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     return Settings(
         data_dir=Path(env.get("YUNO_DATA_DIR") or ROOT / "data"),
         production=production,
-        allowed_hosts=hosts or ("127.0.0.1", "localhost", "[::1]", "testserver"),
+        allowed_hosts=hosts or ("127.0.0.1", "localhost", "[::1]"),
         local_enabled=env.get("YUNO_ENABLE_LOCAL", "1") == "1",
         ollama_url=ollama_url,
         ollama_model=env.get("YUNO_OLLAMA_MODEL") or "qwen2.5:1.5b",

@@ -26,15 +26,13 @@ def check(config: Path) -> tuple[bool, str]:
     started = time.monotonic()
     with tempfile.TemporaryDirectory() as meta:
         run = subprocess.run(
-            ["java", f"-Djava.io.tmpdir={meta}", "-XX:+UseParallelGC", "-Xmx512m", "-cp", str(JAR), "tlc2.TLC", "-workers", "2",
+            ["java", f"-Djava.io.tmpdir={meta}", "-XX:+UseParallelGC", "-Xmx512m", "-cp", str(JAR), "tlc2.TLC", "-workers", "2",  # noqa: E501
              "-coverage", "1", "-metadir", meta, "-config", config.name, f"{module}.tla"],
             cwd=HERE, capture_output=True, text=True, timeout=300,
         )  # fmt: skip
     seconds = time.monotonic() - started
     violated = re.search(r"Invariant (\w+) is violated", run.stdout)
-    states = re.findall(
-        r"(\d+) states generated, (\d+) distinct states found, (\d+) states left", run.stdout
-    )
+    states = re.findall(r"(\d+) states generated, (\d+) distinct states found, (\d+) states left", run.stdout)
     depth = re.search(r"depth of the complete state graph search is (\d+)", run.stdout)
     if ".bug-" in config.name or ".reach-" in config.name:
         ok = run.returncode == 12 and violated is not None

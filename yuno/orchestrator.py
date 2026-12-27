@@ -130,6 +130,8 @@ class Orchestrator:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.tasks.clear()
+        self.running.clear()
 
     async def forget_user(self, user_id: str) -> None:
         """Stop this user's work before their data is erased."""
@@ -160,6 +162,7 @@ class Orchestrator:
         current = self.running.get(ref.conversation_id)
         if current and current.generation_id == ref.generation_id:
             del self.running[ref.conversation_id]
+            self.tasks.pop(ref.conversation_id, None)
 
     async def _emit(self, ref: GenerationRef, kind: str, **data: Any) -> None:
         await self._emit_to(

@@ -25,6 +25,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -84,8 +85,7 @@ class SendMessage(BaseModel):
     def _has_content(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("the message is empty")
-        # A lone surrogate cannot be stored or sent as UTF-8.
-        return value.encode("utf-8", "replace").decode("utf-8")
+        return value
 
 
 class Bootstrap(BaseModel):
@@ -296,6 +296,12 @@ async def _invalid_transition(request: Request, exc: InvalidTransition) -> JSONR
     return JSONResponse({"detail": f"This reminder is {exc.current}, so that isn't possible."}, 409)
 
 
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    # Without the input: echoing it repeats private text, and a lone surrogate cannot be encoded.
+    return JSONResponse({"detail": [{"loc": e["loc"], "msg": e["msg"]} for e in exc.errors()]}, 422)
+
+
 @app.exception_handler(Exception)
 async def _unexpected_error(request: Request, exc: Exception) -> JSONResponse:
     log.error("unhandled error", exc_info=exc, extra={"path": request.url.path})
@@ -402,6 +408,7 @@ async def activity(who: Who):
 async def new_conversation(who: Changing, response: Response):
     conversation_id = await asyncio.to_thread(store.create_conversation, who[0])
     _set_identity(response, who[0], conversation_id)
+    await hub.send(who[0], {"type": "workspace.changed"})
     return {"conversation_id": conversation_id}
 
 
@@ -507,6 +514,7 @@ async def change_memory(body: MemoryChange, who: Changing):
 @app.post("/api/settings")
 async def change_settings(body: SettingsChange, who: Changing):
     await asyncio.to_thread(store.update_settings, who[0], body.timezone, body.cloud_enabled)
+    await hub.send(who[0], {"type": "workspace.changed"})
     return await asyncio.to_thread(store.settings, who[0])
 
 
@@ -514,6 +522,7 @@ async def change_settings(body: SettingsChange, who: Changing):
 async def delete_account(body: DeleteAccount, who: Changing, response: Response):
     await engine.forget_user(who[0])
     await asyncio.to_thread(store.delete_user, who[0])
+    await hub.send(who[0], {"type": "workspace.changed"})  # other tabs find the account gone
     response.delete_cookie(security.COOKIE)
     return {"deleted": True}
 

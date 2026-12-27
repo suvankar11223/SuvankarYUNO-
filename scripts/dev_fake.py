@@ -19,8 +19,6 @@ os.environ |= {
 }
 os.environ.pop("OPENROUTER_API_KEY", None)
 
-model = uvicorn.Server(
-    uvicorn.Config(create_app(0.08), host="127.0.0.1", port=11999, log_level="warning")
-)
+model = uvicorn.Server(uvicorn.Config(create_app(0.08), host="127.0.0.1", port=11999, log_level="warning"))
 threading.Thread(target=model.run, daemon=True).start()
 uvicorn.run("yuno.api:app", host="127.0.0.1", port=8010, log_level="warning")

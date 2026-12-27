@@ -6,7 +6,8 @@ from pathlib import Path
 os.environ["YUNO_DATA_DIR"] = tempfile.mkdtemp(prefix="yuno-tests-")
 os.environ["YUNO_COOKIE_SECRET"] = "test-secret-long-enough-for-local-tests"
 os.environ["YUNO_ENABLE_LOCAL"] = "0"
-for name in ("OPENROUTER_API_KEY", "YUNO_ENV", "YUNO_ALLOWED_HOSTS"):
+os.environ["YUNO_ALLOWED_HOSTS"] = "testserver,127.0.0.1"
+for name in ("OPENROUTER_API_KEY", "YUNO_ENV"):
     os.environ.pop(name, None)
 
 import pytest

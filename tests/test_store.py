@@ -183,14 +183,14 @@ def test_concurrent_accepts_get_unique_user_sequences(store, user_conversation):
         return store.accept_message(user, conversation, f"request-{i:08d}", f"message {i}")
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        accepted = list(pool.map(accept, range(1, 17)))
+        list(pool.map(accept, range(1, 17)))
     seqs = [m.user_seq for m in store.messages(user, conversation)]
     assert len(seqs) == 16 and len(set(seqs)) == 16
     assert sorted(seqs) == list(range(1, 17))
 
 
 def test_memory_is_scoped_to_user(store, user_conversation):
-    user, conversation = user_conversation
+    user, _ = user_conversation
     other = store.create_user("UTC")
     assert store.facts(user) == [] and store.facts(other) == []
 
@@ -373,7 +373,6 @@ def test_duplicate_open_reminder_is_rejected(store, user_conversation):
 
 
 def test_separate_reminder_requires_explicit_user_wording(store, user_conversation):
-
     user, conversation = user_conversation
     first = store.accept_message(user, conversation, "request-0001", "Remind me to review the report")
     store.commit(

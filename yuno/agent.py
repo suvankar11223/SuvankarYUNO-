@@ -72,7 +72,7 @@ EXAMPLES = """Examples of messages and replies:
 ["Move it to 6 pm"] with open reminder r1 -> {"reminders":[{"op":"revise","reminder":"r1","title":null,"when":"<same day>T18:00"}],"facts":[],"response":"Moved to 6 pm."}
 ["Cancel the dentist reminder"] with r2 dentist -> {"reminders":[{"op":"cancel","reminder":"r2","title":null,"when":null}],"facts":[],"response":"Cancelled."}
 ["Remember that I live in Pune"] -> {"reminders":[],"facts":[{"attribute":"home_city","topic":"","value":"Pune"}],"response":"I'll remember that you live in Pune."}
-["What is the capital of France?"] -> {"reminders":[],"facts":[],"response":"Paris."}"""
+["What is the capital of France?"] -> {"reminders":[],"facts":[],"response":"Paris."}"""  # noqa: E501
 
 
 @dataclass(frozen=True)

@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from typing import Any
 
 from yuno.db import Database
 from yuno.domain import (
@@ -614,7 +615,7 @@ class Store:
             ).fetchall()
         return [Reminder(row[0], ActionStatus(row[1]), *row[2:]) for row in rows]
 
-    def reminder_feed(self, user_id: str) -> list[dict[str, object]]:
+    def reminder_feed(self, user_id: str) -> list[dict[str, Any]]:
         """Reminders for the interface, open ones first, with where each one came from."""
         with self.db.read() as conn:
             rows = conn.execute(
@@ -631,7 +632,7 @@ class Store:
             ).fetchall()
         return [dict(row) | {"is_private": bool(row["is_private"])} for row in rows]
 
-    def memory_feed(self, user_id: str) -> list[dict[str, object]]:
+    def memory_feed(self, user_id: str) -> list[dict[str, Any]]:
         """Current facts with the words that justify each one, and how often each was corrected."""
         with self.db.read() as conn:
             rows = conn.execute(
@@ -654,8 +655,8 @@ class Store:
         with self.db.read() as conn:
             _own_conversation(conn, user_id, conversation_id)
             rows = conn.execute(
-                "SELECT m.id, m.text, m.status, m.is_private, m.created_at,"
-                " g.id AS generation_id, r.text AS reply, r.is_private AS reply_private,"
+                "SELECT m.id, m.client_request_id AS client_message_id, m.text, m.status, m.is_private,"
+                " m.created_at, g.id AS generation_id, r.text AS reply, r.is_private AS reply_private,"
                 " r.created_at AS replied_at, a.provider, a.model, a.route_reason, a.latency_ms"
                 " FROM messages m"
                 " LEFT JOIN generations g ON g.trigger_message_id = m.id AND g.status = 'committed'"
@@ -1003,7 +1004,8 @@ def _apply_fact(
     """Ordered by the message a fact quotes, so a late write can't undo a newer correction."""
     key = (user_id, fact.attribute, " ".join(fact.topic.casefold().split()))
     latest = conn.execute(
-        "SELECT f.id, m.user_seq, f.is_private FROM memory_facts f JOIN messages m ON m.id = f.source_message_id"
+        "SELECT f.id, m.user_seq, f.is_private FROM memory_facts f"
+        " JOIN messages m ON m.id = f.source_message_id"
         " WHERE f.user_id = ? AND f.attribute = ? AND f.topic = ? AND f.status <> 'superseded'",
         key,
     ).fetchone()

@@ -69,7 +69,8 @@ CANCEL_CUES = (
     "don't need", "do not need", "scrap",
 )  # fmt: skip
 COMPLETE_CUES = (
-    "done", "complete", "finished", "completed", "mark it", "mark that", "mark the", "mark my", "i did", "i've done", "already did", "took care",
+    "done", "complete", "finished", "completed", "mark it", "mark that", "mark the", "mark my",
+    "i did", "i've done", "already did", "took care",
 )  # fmt: skip
 MEMORY_CUES = (
     "remember", "don't forget", "do not forget", "i prefer", "my home city", "i live in", "i moved to",
